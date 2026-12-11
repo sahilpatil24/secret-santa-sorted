@@ -35,3 +35,62 @@ function buildOptions(ids, allowed, rng) {
   }
   return options;
 }
+
+function tryAssign(giver, options, matchR, visited) {
+  for (const r of options.get(giver)) {
+    if (visited.has(r)) continue;
+    visited.add(r);
+    const current = matchR.get(r);
+    if (current === undefined || tryAssign(current, options, matchR, visited)) {
+      matchR.set(r, giver);
+      return true;
+    }
+  }
+  return false;
+}
+
+const toAssignment = (matchR) => new Map([...matchR].map(([r, g]) => [g, r]));
+
+export function hasSwaps(assignment) {
+  for (const [g, r] of assignment) if (assignment.get(r) === g) return true;
+  return false;
+}
+
+/**
+ * Make a full draw.
+ * Returns { ok: true, assignment: Map(giver -> recipient), hasSwaps }
+ *      or { ok: false, reason, stuck: [ids] } where `stuck` is a group of people whose combined
+ *         allowed recipients are too few (a Hall violation), so the organizer knows which rules to relax.
+ */
+export function drawAssignments(ids, allowed, { rng = secureRng(), avoidSwaps = true, attempts = 200 } = {}) {
+  if (ids.length < 3) return { ok: false, reason: 'TOO_FEW', stuck: [] };
+  let fallback = null;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const options = buildOptions(ids, allowed, rng);
+    const matchR = new Map();
+    for (const g of shuffle(ids, rng)) {
+      const visited = new Set();
+      if (!tryAssign(g, options, matchR, visited)) {
+        // Maximum matching is independent of order, so the first failure is final.
+        const stuck = [g, ...[...visited].map((r) => matchR.get(r))];
+        return { ok: false, reason: 'NO_VALID_DRAW', stuck: [...new Set(stuck)] };
+      }
+    }
+    const assignment = toAssignment(matchR);
+    const swaps = hasSwaps(assignment);
+    if (!swaps || !avoidSwaps) return { ok: true, assignment, hasSwaps: swaps };
+    fallback = { ok: true, assignment, hasSwaps: true };
+  }
+  return fallback; // swaps are unavoidable with these rules
+}
+
+/** Check a draw against the rules. Used by tests and as a safety net before saving. */
+export function validateAssignment(ids, assignment, allowed) {
+  const recipients = new Set();
+  for (const g of ids) {
+    const r = assignment.get(g);
+    if (!r || r === g || !ids.includes(r) || !allowed(g, r) || recipients.has(r)) return false;
+    recipients.add(r);
+  }
+  return recipients.size === ids.length && assignment.size === ids.length;
+}
