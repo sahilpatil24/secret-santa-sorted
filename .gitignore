@@ -1,0 +1,5 @@
+node_modules/
+.aws-sam/
+frontend/config.js.local
+*.log
+.DS_Store
