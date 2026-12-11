@@ -84,6 +84,36 @@ export function drawAssignments(ids, allowed, { rng = secureRng(), avoidSwaps = 
   return fallback; // swaps are unavoidable with these rules
 }
 
+/**
+ * Remove `leaverId` from an existing draw with the fewest changes.
+ * Two people are left unmatched: the giver who had the leaver, and the person the leaver was
+ * buying for. We try the direct pairing first, then search for one augmenting path.
+ * Returns { ok, assignment, changed: [giver ids whose recipient changed] } or { ok: false, reason }.
+ */
+export function repairAfterLeave(assignment, leaverId, allowed, { rng = secureRng() } = {}) {
+  const members = [...assignment.keys()].filter((id) => id !== leaverId);
+  if (members.length < 3) return { ok: false, reason: 'TOO_FEW' };
+  const orphanedRecipient = assignment.get(leaverId);
+  let orphanedGiver;
+  const matchR = new Map();
+  for (const [g, r] of assignment) {
+    if (g === leaverId) continue;
+    if (r === leaverId) orphanedGiver = g;
+    else matchR.set(r, g);
+  }
+  const options = buildOptions(members, allowed, rng);
+  const first = options.get(orphanedGiver);
+  const at = first.indexOf(orphanedRecipient);
+  if (at > 0) {
+    first.splice(at, 1);
+    first.unshift(orphanedRecipient);
+  }
+  if (!tryAssign(orphanedGiver, options, matchR, new Set())) return { ok: false, reason: 'NO_REPAIR' };
+  const next = toAssignment(matchR);
+  const changed = members.filter((g) => next.get(g) !== assignment.get(g));
+  return { ok: true, assignment: next, changed };
+}
+
 /** Check a draw against the rules. Used by tests and as a safety net before saving. */
 export function validateAssignment(ids, assignment, allowed) {
   const recipients = new Set();
