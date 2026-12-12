@@ -62,3 +62,49 @@ test('directed rules are respected one way only', () => {
     assert.notEqual(res.assignment.get('u0'), 'u1');
   }
 });
+
+test('repair after dropout stays valid and changes few assignments', () => {
+  const people = ids(10);
+  const allowed = rulesToAllowed([['u0', 'u1'], ['u2', 'u3']]);
+  let totalChanged = 0;
+  let runs = 0;
+  for (let seed = 1; seed <= 300; seed++) {
+    const rng = seededRng(seed);
+    const { assignment } = drawAssignments(people, allowed, { rng });
+    const leaver = people[seed % people.length];
+    const res = repairAfterLeave(assignment, leaver, allowed, { rng });
+    assert.ok(res.ok, `seed ${seed}`);
+    const rest = people.filter((p) => p !== leaver);
+    assert.ok(validateAssignment(rest, res.assignment, allowed));
+    assert.ok(!res.assignment.has(leaver));
+    // Anyone not listed as changed keeps their original recipient.
+    for (const g of rest) if (!res.changed.includes(g)) assert.equal(res.assignment.get(g), assignment.get(g));
+    totalChanged += res.changed.length;
+    runs++;
+  }
+  assert.ok(totalChanged / runs < 3, `average changed ${totalChanged / runs}`);
+});
+
+test('repair when leaver and their giver were swapped partners', () => {
+  const people = ids(5);
+  const assignment = new Map([['u0', 'u1'], ['u1', 'u0'], ['u2', 'u3'], ['u3', 'u4'], ['u4', 'u2']]);
+  const res = repairAfterLeave(assignment, 'u1', () => true, { rng: seededRng(3) });
+  assert.ok(res.ok);
+  assert.ok(validateAssignment(['u0', 'u2', 'u3', 'u4'], res.assignment, () => true));
+});
+
+test('repair reports failure when the group becomes too small', () => {
+  const assignment = new Map([['a', 'b'], ['b', 'c'], ['c', 'a']]);
+  assert.equal(repairAfterLeave(assignment, 'a', () => true).reason, 'TOO_FEW');
+});
+
+test('scales: 500 people with many rules draws quickly', () => {
+  const people = ids(500);
+  const pairs = [];
+  for (let i = 0; i < 500; i += 2) pairs.push([`u${i}`, `u${i + 1}`]);
+  const allowed = rulesToAllowed(pairs);
+  const t = Date.now();
+  const res = drawAssignments(people, allowed);
+  assert.ok(res.ok);
+  assert.ok(Date.now() - t < 3000);
+});
