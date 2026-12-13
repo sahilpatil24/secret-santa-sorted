@@ -113,5 +113,34 @@ export function createService({ repo, rng = secureRng(), now = () => new Date().
       }
       return out;
     },
+
+    async setWishlist(user, groupId, input) {
+      const { member } = await requireMember(groupId, user.id);
+      if (!Array.isArray(input.items) || input.items.length > 20) throw badRequest('A wishlist can have up to 20 items.');
+      const items = input.items.map((i) => text(i, 'Wishlist item', { min: 1, max: 120 }));
+      const note = text(input.note ?? '', 'Note', { max: 300 });
+      await repo.put({ ...member, wishlist: { items, note } });
+      return { ok: true };
+    },
+
+    async addRule(user, groupId, input) {
+      const { meta } = await requireOrganizer(groupId, user.id);
+      if (meta.status !== 'open') throw conflict('DRAW_ALREADY_RUN', 'Rules can only change before the draw. Reset the draw first.');
+      let { a, b } = input;
+      const directed = Boolean(input.directed);
+      if (!a || !b || a === b) throw badRequest('Pick two different people.');
+      const [ma, mb] = await Promise.all([repo.get(gpk(groupId), `MEMBER#${a}`), repo.get(gpk(groupId), `MEMBER#${b}`)]);
+      if (!ma || !mb) throw badRequest('Both people must be in the group.');
+      if (!directed && a > b) [a, b] = [b, a];
+      await repo.put({ pk: gpk(groupId), sk: `RULE#${a}~${b}`, a, b, directed });
+      return { id: `${a}~${b}` };
+    },
+
+    async removeRule(user, groupId, ruleId) {
+      const { meta } = await requireOrganizer(groupId, user.id);
+      if (meta.status !== 'open') throw conflict('DRAW_ALREADY_RUN', 'Rules can only change before the draw. Reset the draw first.');
+      await repo.delete(gpk(groupId), `RULE#${ruleId}`);
+      return { ok: true };
+    },
   };
 }
