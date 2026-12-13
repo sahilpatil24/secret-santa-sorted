@@ -142,5 +142,51 @@ export function createService({ repo, rng = secureRng(), now = () => new Date().
       await repo.delete(gpk(groupId), `RULE#${ruleId}`);
       return { ok: true };
     },
+
+    /** Run (or with force, re-run) the draw. Never returns the assignments. */
+    async runDraw(user, groupId, { force = false } = {}) {
+      const { meta } = await requireOrganizer(groupId, user.id);
+      if (meta.status === 'drawn' && !force) throw conflict('DRAW_ALREADY_RUN', 'The draw has already been run. Use redraw to start over.');
+      const previous = meta.status;
+      if (!(await repo.transition(gpk(groupId), 'META', force ? ['open', 'drawn'] : ['open'], 'drawing'))) {
+        throw conflict('BUSY', 'The group is changing right now. Try again in a moment.');
+      }
+      try {
+        const members = await loadMembers(groupId);
+        const ids = members.map((m) => m.userId);
+        const allowed = allowedFrom(await loadRules(groupId));
+        const res = drawAssignments(ids, allowed, { rng });
+        if (!res.ok) {
+          const names = new Map(members.map((m) => [m.userId, m.displayName]));
+          if (res.reason === 'TOO_FEW') throw unprocessable('TOO_FEW', 'You need at least 3 people to draw.');
+          const who = res.stuck.map((id) => names.get(id)).join(', ');
+          throw unprocessable('NO_VALID_DRAW', `No valid draw exists with the current rules. The problem involves: ${who}. Remove one of the rules that involve them.`, { stuck: res.stuck });
+        }
+        if (!validateAssignment(ids, res.assignment, allowed)) throw new AppError(500, 'INTERNAL', 'Draw failed its own safety check.');
+        const version = meta.drawVersion + 1;
+        await repo.putMany([...res.assignment].map(([giverId, recipientId]) => ({
+          pk: gpk(groupId), sk: `ASSIGN#${giverId}`, giverId, recipientId, version, notice: null,
+        })));
+        await repo.transition(gpk(groupId), 'META', ['drawing'], 'drawn', { drawVersion: version, drawnAt: now(), resetReason: null });
+        return { status: 'drawn', participants: ids.length };
+      } catch (e) {
+        await repo.transition(gpk(groupId), 'META', ['drawing'], previous);
+        throw e;
+      }
+    },
+
+    /** The only way to read an assignment: your own, and your recipient's wishlist. */
+    async getMyDraw(user, groupId) {
+      const { meta } = await requireMember(groupId, user.id);
+      if (meta.status !== 'drawn' && meta.status !== 'repairing') throw notFound('The draw has not been run yet.');
+      const a = await repo.get(gpk(groupId), `ASSIGN#${user.id}`);
+      if (!a) throw notFound('You have no assignment yet.');
+      const recipient = await repo.get(gpk(groupId), `MEMBER#${a.recipientId}`);
+      return {
+        recipient: { displayName: recipient.displayName, wishlist: recipient.wishlist },
+        budget: meta.budget, currency: meta.currency, exchangeDate: meta.exchangeDate,
+        version: a.version, notice: a.notice ?? null,
+      };
+    },
   };
 }
