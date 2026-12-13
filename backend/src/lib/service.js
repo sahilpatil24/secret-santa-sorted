@@ -188,5 +188,59 @@ export function createService({ repo, rng = secureRng(), now = () => new Date().
         version: a.version, notice: a.notice ?? null,
       };
     },
+
+    /** A person leaves, or the organizer removes someone. Before the draw this is a plain delete. */
+    async removeMember(user, groupId, memberId) {
+      const { meta } = await requireMember(groupId, user.id);
+      if (memberId !== user.id && meta.organizerId !== user.id) throw forbidden('Only the organizer can remove other people.');
+      if (memberId === meta.organizerId) throw conflict('ORGANIZER_CANNOT_LEAVE', 'The organizer cannot leave the group.');
+      const target = await repo.get(gpk(groupId), `MEMBER#${memberId}`);
+      if (!target) throw notFound('That person is not in the group.');
+
+      const cleanup = async () => {
+        const rules = (await loadRules(groupId)).filter((r) => r.a === memberId || r.b === memberId);
+        await repo.deleteMany([
+          { pk: gpk(groupId), sk: `MEMBER#${memberId}` },
+          { pk: `USER#${memberId}`, sk: `GROUP#${groupId}` },
+          ...rules.map((r) => ({ pk: r.pk, sk: r.sk })),
+        ]);
+      };
+
+      if (meta.status === 'open') {
+        await cleanup();
+        return { status: 'open', reassigned: 0 };
+      }
+      if (!(await repo.transition(gpk(groupId), 'META', ['drawn'], 'repairing'))) {
+        throw conflict('BUSY', 'The group is changing right now. Try again in a moment.');
+      }
+      try {
+        const assigns = await repo.query(gpk(groupId), 'ASSIGN#');
+        const assignment = new Map(assigns.map((a) => [a.giverId, a.recipientId]));
+        const allowed = allowedFrom(await loadRules(groupId));
+        const res = repairAfterLeave(assignment, memberId, allowed, { rng });
+        if (res.ok) {
+          const stamp = now();
+          const changedRows = res.changed.map((g) => ({
+            pk: gpk(groupId), sk: `ASSIGN#${g}`, giverId: g, recipientId: res.assignment.get(g), version: meta.drawVersion,
+            notice: 'Someone left the exchange, so your recipient changed. The person shown now is your match.', noticeAt: stamp,
+          }));
+          await repo.putMany(changedRows);
+          await repo.delete(gpk(groupId), `ASSIGN#${memberId}`);
+          await cleanup();
+          await repo.transition(gpk(groupId), 'META', ['repairing'], 'drawn');
+          return { status: 'drawn', reassigned: res.changed.length };
+        }
+        // No repair exists (or too few people left): clear the draw so the organizer can run it again.
+        await repo.deleteMany(assigns.map((a) => ({ pk: a.pk, sk: a.sk })));
+        await cleanup();
+        await repo.transition(gpk(groupId), 'META', ['repairing'], 'open', {
+          resetReason: res.reason === 'TOO_FEW' ? 'Someone left and fewer than 3 people remain.' : 'Someone left and the rules leave no way to patch the draw, so it was reset.',
+        });
+        return { status: 'open', reassigned: 0, reset: true };
+      } catch (e) {
+        await repo.transition(gpk(groupId), 'META', ['repairing'], 'drawn');
+        throw e;
+      }
+    },
   };
 }
