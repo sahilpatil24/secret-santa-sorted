@@ -1,0 +1,117 @@
+// Business logic. Knows nothing about HTTP or DynamoDB: it talks to a repo with a small contract.
+//
+// Key layout (single table):
+//   GROUP#<g>  META                  group settings and status (open | drawing | drawn | repairing)
+//   GROUP#<g>  MEMBER#<userId>       display name and wishlist
+//   GROUP#<g>  RULE#<a>~<b>          off-limits pair (directed or both ways)
+//   GROUP#<g>  ASSIGN#<giverId>      who this giver buys for (only ever read for the caller)
+//   JOIN#<code> META                 join code -> group id
+//   USER#<id>  GROUP#<g>             index of a user's groups
+import { AppError, badRequest, forbidden, notFound, conflict, unprocessable } from './errors.js';
+import { newId, newJoinCode } from './ids.js';
+import { drawAssignments, repairAfterLeave, validateAssignment, secureRng } from './draw.js';
+
+const MAX_MEMBERS = 500;
+const gpk = (g) => `GROUP#${g}`;
+const text = (v, field, { min = 0, max }) => {
+  const s = typeof v === 'string' ? v.trim() : '';
+  if (s.length < min || s.length > max) throw badRequest(`${field} must be ${min ? `${min} to ` : 'up to '}${max} characters.`);
+  return s;
+};
+
+export function createService({ repo, rng = secureRng(), now = () => new Date().toISOString() }) {
+  async function loadGroup(groupId) {
+    const meta = await repo.get(gpk(groupId), 'META');
+    if (!meta) throw notFound('Group not found.');
+    return meta;
+  }
+  async function requireMember(groupId, userId) {
+    const meta = await loadGroup(groupId);
+    const member = await repo.get(gpk(groupId), `MEMBER#${userId}`);
+    if (!member) throw forbidden('You are not in this group.');
+    return { meta, member };
+  }
+  async function requireOrganizer(groupId, userId) {
+    const ctx = await requireMember(groupId, userId);
+    if (ctx.meta.organizerId !== userId) throw forbidden('Only the organizer can do this.');
+    return ctx;
+  }
+  const loadMembers = async (g) => (await repo.query(gpk(g), 'MEMBER#'));
+  const loadRules = async (g) => (await repo.query(gpk(g), 'RULE#'));
+
+  function allowedFrom(rules) {
+    const blocked = new Set();
+    for (const r of rules) {
+      blocked.add(`${r.a}>${r.b}`);
+      if (!r.directed) blocked.add(`${r.b}>${r.a}`);
+    }
+    return (g, r) => !blocked.has(`${g}>${r}`);
+  }
+
+  async function addToUserIndex(userId, meta) {
+    await repo.put({ pk: `USER#${userId}`, sk: `GROUP#${meta.groupId}`, groupId: meta.groupId, groupName: meta.name, joinedAt: now() });
+  }
+
+  return {
+    async createGroup(user, input) {
+      const name = text(input.name, 'Group name', { min: 1, max: 60 });
+      const displayName = text(input.displayName ?? user.name, 'Your name', { min: 1, max: 40 });
+      const budget = Number(input.budget);
+      if (!Number.isFinite(budget) || budget <= 0 || budget > 1_000_000) throw badRequest('Budget must be a positive number.');
+      const currency = String(input.currency ?? 'INR').toUpperCase();
+      if (!/^[A-Z]{3}$/.test(currency)) throw badRequest('Currency must be a 3-letter code such as INR or USD.');
+      const exchangeDate = input.exchangeDate ? String(input.exchangeDate) : null;
+      if (exchangeDate && !/^\d{4}-\d{2}-\d{2}$/.test(exchangeDate)) throw badRequest('Exchange date must look like 2026-12-25.');
+
+      const groupId = newId();
+      let joinCode;
+      for (let i = 0; i < 8; i++) {
+        const code = newJoinCode();
+        if (await repo.putIfAbsent({ pk: `JOIN#${code}`, sk: 'META', groupId })) { joinCode = code; break; }
+      }
+      if (!joinCode) throw new AppError(500, 'JOIN_CODE', 'Could not allocate a join code. Try again.');
+      const meta = { pk: gpk(groupId), sk: 'META', groupId, name, budget, currency, exchangeDate, organizerId: user.id, joinCode, status: 'open', drawVersion: 0, createdAt: now() };
+      await repo.put(meta);
+      await repo.put({ pk: gpk(groupId), sk: `MEMBER#${user.id}`, userId: user.id, displayName, wishlist: { items: [], note: '' }, joinedAt: now() });
+      await addToUserIndex(user.id, meta);
+      return { groupId, joinCode };
+    },
+
+    async joinGroup(user, input) {
+      const code = text(input.joinCode, 'Join code', { min: 4, max: 12 }).toUpperCase();
+      const displayName = text(input.displayName ?? user.name, 'Your name', { min: 1, max: 40 });
+      const link = await repo.get(`JOIN#${code}`, 'META');
+      if (!link) throw notFound('No group has that join code.');
+      const meta = await loadGroup(link.groupId);
+      const existing = await repo.get(gpk(meta.groupId), `MEMBER#${user.id}`);
+      if (existing) return { groupId: meta.groupId };
+      if (meta.status !== 'open') throw conflict('DRAW_ALREADY_RUN', 'The draw has already been run, so new people cannot join. Ask the organizer to reset it.');
+      if ((await loadMembers(meta.groupId)).length >= MAX_MEMBERS) throw conflict('GROUP_FULL', `Groups are limited to ${MAX_MEMBERS} people.`);
+      await repo.put({ pk: gpk(meta.groupId), sk: `MEMBER#${user.id}`, userId: user.id, displayName, wishlist: { items: [], note: '' }, joinedAt: now() });
+      await addToUserIndex(user.id, meta);
+      return { groupId: meta.groupId };
+    },
+
+    async listMyGroups(user) {
+      const rows = await repo.query(`USER#${user.id}`, 'GROUP#');
+      return rows.map((r) => ({ groupId: r.groupId, name: r.groupName }));
+    },
+
+    async getGroup(user, groupId) {
+      const { meta, member } = await requireMember(groupId, user.id);
+      const members = await loadMembers(groupId);
+      const isOrganizer = meta.organizerId === user.id;
+      const nameOf = new Map(members.map((m) => [m.userId, m.displayName]));
+      const out = {
+        groupId, name: meta.name, budget: meta.budget, currency: meta.currency, exchangeDate: meta.exchangeDate,
+        status: meta.status, drawVersion: meta.drawVersion, resetReason: meta.resetReason ?? null,
+        joinCode: meta.joinCode, isOrganizer, me: { id: user.id, displayName: member.displayName, wishlist: member.wishlist },
+        members: members.map((m) => ({ id: m.userId, displayName: m.displayName, isOrganizer: m.userId === meta.organizerId, hasWishlist: m.wishlist.items.length > 0 })),
+      };
+      if (isOrganizer) {
+        out.rules = (await loadRules(groupId)).map((r) => ({ id: `${r.a}~${r.b}`, a: r.a, b: r.b, aName: nameOf.get(r.a), bName: nameOf.get(r.b), directed: r.directed }));
+      }
+      return out;
+    },
+  };
+}
