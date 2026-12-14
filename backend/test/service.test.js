@@ -103,3 +103,74 @@ test('cannot draw twice without force, and cannot join after the draw', async ()
   await assert.rejects(svc.joinGroup(U('late'), { joinCode }), { code: 'DRAW_ALREADY_RUN' });
   await svc.runDraw(U('org'), groupId, { force: true });
 });
+
+test('late dropout: repaired quietly, few changes, no one else notified', async () => {
+  const { svc, groupId, users } = await setup(8, 11);
+  await svc.runDraw(U('org'), groupId);
+  const before = await readAll(svc, groupId, users);
+  const res = await svc.removeMember(U('p3'), groupId, 'p3');
+  assert.equal(res.status, 'drawn');
+  const rest = users.filter((u) => u !== 'p3');
+  const after = await readAll(svc, groupId, rest);
+  assert.equal(new Set(after.values()).size, 7);
+  assert.ok(![...after.values()].includes('P3'));
+  let notified = 0;
+  for (const u of rest) {
+    const d = await svc.getMyDraw(U(u), groupId);
+    if (d.notice) notified++;
+    else assert.equal(after.get(u), before.get(u));
+  }
+  assert.equal(notified, res.reassigned);
+  assert.ok(notified >= 1 && notified <= 4);
+  await assert.rejects(svc.getMyDraw(U('p3'), groupId), { status: 403 });
+});
+
+test('dropout response does not say who changed', async () => {
+  const { svc, groupId } = await setup(6, 5);
+  await svc.runDraw(U('org'), groupId);
+  const res = await svc.removeMember(U('org'), groupId, 'p2');
+  assert.deepEqual(Object.keys(res).sort(), ['reassigned', 'status']);
+});
+
+test('organizer can remove someone; others cannot; organizer cannot leave', async () => {
+  const { svc, groupId } = await setup(5);
+  await assert.rejects(svc.removeMember(U('p1'), groupId, 'p2'), { status: 403 });
+  await assert.rejects(svc.removeMember(U('org'), groupId, 'org'), { code: 'ORGANIZER_CANNOT_LEAVE' });
+  await svc.removeMember(U('org'), groupId, 'p2');
+  assert.equal((await svc.getGroup(U('org'), groupId)).members.length, 4);
+});
+
+test('leaving before the draw removes the person and their rules', async () => {
+  const { svc, groupId } = await setup(5);
+  await svc.addRule(U('org'), groupId, { a: 'p1', b: 'p2' });
+  await svc.removeMember(U('p1'), groupId, 'p1');
+  const g = await svc.getGroup(U('org'), groupId);
+  assert.equal(g.rules.length, 0);
+  assert.equal(g.members.length, 4);
+});
+
+test('if no repair exists the draw resets to open with a reason', async () => {
+  const { svc, groupId } = await setup(3);
+  await svc.runDraw(U('org'), groupId);
+  const res = await svc.removeMember(U('p1'), groupId, 'p1');
+  assert.equal(res.status, 'open');
+  const g = await svc.getGroup(U('org'), groupId);
+  assert.equal(g.status, 'open');
+  assert.match(g.resetReason, /fewer than 3/);
+  await assert.rejects(svc.getMyDraw(U('org'), groupId), { status: 404 });
+});
+
+test('input validation', async () => {
+  const svc = createService({ repo: createMemoryRepo() });
+  await assert.rejects(svc.createGroup(U('a'), { name: '', budget: 10 }), { status: 400 });
+  await assert.rejects(svc.createGroup(U('a'), { name: 'x', budget: -5 }), { status: 400 });
+  await assert.rejects(svc.createGroup(U('a'), { name: 'x', budget: 5, currency: 'rupees' }), { status: 400 });
+  await assert.rejects(svc.joinGroup(U('a'), { joinCode: 'ZZZZZZ' }), { status: 404 });
+});
+
+test('router: auth required, JSON errors, unknown routes', async () => {
+  const { svc } = await setup(3);
+  assert.equal((await handleRequest(svc, { method: 'GET', path: '/groups', user: null })).status, 401);
+  assert.equal((await handleRequest(svc, { method: 'POST', path: '/groups', body: '{bad', user: U('a') })).status, 400);
+  assert.equal((await handleRequest(svc, { method: 'GET', path: '/nope', user: U('a') })).status, 404);
+});
