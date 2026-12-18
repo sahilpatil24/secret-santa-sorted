@@ -220,3 +220,72 @@ function joinScreen(code = '') {
     h('div', { class: 'row' }, h('button', { class: 'primary' }, 'Join'))));
 }
 
+async function groupScreen(id) {
+  const reload = () => groupScreen(id);
+  const g = await api('GET', `/groups/${id}`);
+  const open = g.status === 'open';
+  const drawn = g.status === 'drawn' || g.status === 'repairing';
+  const shareLink = `${location.origin}${location.pathname}#/join/${g.joinCode}`;
+
+  const wishlistForm = h('form', { class: 'panel', onsubmit: (e) => attempt(async () => {
+    e.preventDefault();
+    const items = e.target.elements.items.value.split('\n').map((x) => x.trim()).filter(Boolean);
+    await api('PUT', `/groups/${id}/wishlist`, { items, note: e.target.elements.note.value });
+    flash('Wishlist saved. Only the person who draws you will see it.');
+  }) },
+    h('h3', {}, 'Your wishlist'),
+    h('p', { class: 'muted' }, 'One idea per line. Only the person who draws you can see this.'),
+    h('label', { for: 'items' }, 'Ideas'), h('textarea', { id: 'items', name: 'items', maxlength: 3000 }, g.me.wishlist.items.join('\n')),
+    h('label', { for: 'note' }, 'Anything to avoid (optional)'), h('input', { id: 'note', name: 'note', maxlength: 300, value: g.me.wishlist.note }),
+    h('div', { class: 'row' }, h('button', { class: 'primary' }, 'Save wishlist')));
+
+  const people = h('div', { class: 'panel' }, h('h3', {}, `People (${g.members.length})`), h('ul', { class: 'list' }, g.members.map((m) => {
+    const self = m.id === g.me.id;
+    const label = self ? `${m.displayName} (you)` : m.displayName;
+    let action = null;
+    if (g.isOrganizer && !self) action = confirmButton('Remove', 'Confirm remove', () => attempt(async () => { await api('DELETE', `/groups/${id}/members/${m.id}`); flash(drawn ? 'Removed. The draw was patched.' : 'Removed.'); reload(); }), 'quiet');
+    if (self && !m.isOrganizer) action = confirmButton('Leave', 'Confirm leave', () => attempt(async () => { await api('DELETE', `/groups/${id}/members/${m.id}`); location.hash = '#/'; }), 'quiet');
+    return h('li', {}, h('span', {}, label, m.isOrganizer ? ' (organizer)' : '', h('span', { class: 'muted' }, m.hasWishlist ? ' - wishlist added' : ' - no wishlist yet')), action);
+  })));
+
+  const parts = [
+    h('h1', {}, g.name),
+    h('p', { class: 'lede' }, `Budget ${money(g.budget, g.currency)} per gift.`, g.exchangeDate ? ` Gifts are exchanged on ${longDate(g.exchangeDate)}.` : ''),
+  ];
+  if (g.resetReason) parts.push(h('p', { class: 'banner warn' }, `${g.resetReason} The organizer needs to run the draw again.`));
+  if (drawn) parts.push(h('div', { class: 'banner' }, h('p', {}, 'The draw is done. Your match is ready.'), h('a', { class: 'button primary', href: `#/g/${id}/draw` }, 'Open my draw')));
+  else parts.push(h('p', { class: 'banner' }, 'The draw has not been run yet. Add your wishlist while you wait.'));
+  if (open) parts.push(h('div', { class: 'panel' }, h('h3', {}, 'Invite friends'), h('p', { class: 'joincode' }, g.joinCode),
+    h('div', { class: 'row' }, h('button', { type: 'button', onclick: () => navigator.clipboard?.writeText(shareLink).then(() => flash('Invite link copied.'), () => flash(shareLink)) }, 'Copy invite link'))));
+  parts.push(wishlistForm, people);
+
+  if (g.isOrganizer) {
+    const others = g.members;
+    const ruleForm = open && others.length >= 2 ? h('form', { onsubmit: (e) => attempt(async () => {
+      e.preventDefault();
+      const f = e.target.elements;
+      await api('POST', `/groups/${id}/rules`, { a: f.a.value, b: f.b.value, directed: f.directed.checked });
+      reload();
+    }) },
+      h('div', { class: 'grid2' },
+        h('div', {}, h('label', { for: 'a' }, 'Person'), h('select', { id: 'a', name: 'a' }, others.map((m) => h('option', { value: m.id }, m.displayName)))),
+        h('div', {}, h('label', { for: 'b' }, 'Cannot draw'), h('select', { id: 'b', name: 'b' }, others.map((m, i) => h('option', { value: m.id, selected: i === 1 }, m.displayName))))),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'directed' }), 'One way only (otherwise neither can draw the other)'),
+      h('div', { class: 'row' }, h('button', {}, 'Add rule'))) : null;
+    const rules = g.rules.length
+      ? h('ul', { class: 'list' }, g.rules.map((r) => h('li', {}, h('span', {}, r.directed ? `${r.aName} cannot draw ${r.bName}` : `${r.aName} and ${r.bName} cannot draw each other`),
+        open ? h('button', { class: 'quiet', type: 'button', onclick: () => attempt(async () => { await api('DELETE', `/groups/${id}/rules/${r.id}`); reload(); }) }, 'Remove') : null)))
+      : h('p', { class: 'muted' }, 'No rules yet. Use rules for couples, housemates or people who drew each other last year.');
+    const drawBtn = confirmButton(open ? 'Run the draw' : 'Redraw everyone', open ? 'Confirm: draw now' : 'Confirm: everyone gets a new match', () => attempt(async () => {
+      await api('POST', `/groups/${id}/draw`, { force: !open });
+      flash('Draw complete. Everyone can open their match now.');
+      reload();
+    }), open ? 'primary' : '');
+    parts.push(h('div', { class: 'panel' }, h('h3', {}, 'Organizer'),
+      h('p', { class: 'muted' }, 'You will not be able to see who drew whom. Nobody can, including you.'),
+      h('h3', {}, 'Rules'), rules, ruleForm,
+      h('div', { class: 'row' }, drawBtn, g.members.length < 3 ? h('span', { class: 'muted' }, 'Needs at least 3 people.') : null)));
+  }
+  mount(parts);
+}
+
