@@ -289,3 +289,38 @@ async function groupScreen(id) {
   mount(parts);
 }
 
+async function drawScreen(id) {
+  const d = await api('GET', `/groups/${id}/my-draw`);
+  const reveal = h('div', { class: 'revealed', hidden: true },
+    h('p', {}, `Budget: ${money(d.budget, d.currency)}.`, d.exchangeDate ? ` Exchange on ${longDate(d.exchangeDate)}.` : ''),
+    h('h3', {}, 'Their wishlist'),
+    d.recipient.wishlist.items.length ? h('ul', {}, d.recipient.wishlist.items.map((i) => h('li', {}, i))) : h('p', { class: 'muted' }, 'They have not added any ideas yet. Check back later.'),
+    d.recipient.wishlist.note ? h('p', {}, `Please avoid: ${d.recipient.wishlist.note}`) : null);
+  const env = h('button', { class: 'envelope', type: 'button', 'aria-expanded': 'false', onclick: () => {
+    const nowOpen = !env.classList.contains('open');
+    env.classList.toggle('open', nowOpen); env.setAttribute('aria-expanded', String(nowOpen)); reveal.hidden = !nowOpen;
+  } },
+    h('span', { class: 'body' }), h('span', { class: 'tag' }, h('span', { class: 'to' }, 'You are buying for'), h('span', { class: 'name' }, d.recipient.displayName)),
+    h('span', { class: 'flap' }), h('span', { class: 'seal', 'aria-hidden': 'true' }, 'S'), h('span', { class: 'hint' }, 'Tap to open. Check nobody is looking.'));
+  mount(h('p', {}, h('a', { href: `#/g/${id}` }, 'Back to the exchange')), h('h1', {}, 'Your draw'),
+    d.notice ? h('p', { class: 'banner warn' }, d.notice) : null,
+    h('p', { class: 'lede' }, 'Keep this to yourself until the exchange.'), env, reveal);
+}
+
+/* ---------- router ---------- */
+async function route() {
+  renderNav();
+  if (!loadSession()) return authScreen();
+  const path = location.hash.replace(/^#/, '') || '/';
+  await attempt(async () => {
+    let m;
+    if (path === '/') return await homeScreen();
+    if (path === '/new') return newGroupScreen();
+    if ((m = path.match(/^\/join(?:\/([\w-]+))?$/))) return joinScreen(m[1] ?? '');
+    if ((m = path.match(/^\/g\/([\w-]+)\/draw$/))) return await drawScreen(m[1]);
+    if ((m = path.match(/^\/g\/([\w-]+)$/))) return await groupScreen(m[1]);
+    location.hash = '#/';
+  });
+}
+window.addEventListener('hashchange', route);
+route();
