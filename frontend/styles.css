@@ -63,17 +63,19 @@ textarea { min-height: 7rem; resize: vertical; }
 #status .msg.error { background: var(--berry); }
 
 /* The one memorable element: a sealed envelope that opens to a gift tag. */
-.envelope { position: relative; display: block; width: 100%; max-width: 420px; height: 250px; margin: 1.5rem auto 0; padding: 0; border: 0; background: none; perspective: 900px; }
-.envelope .body { position: absolute; inset: 60px 0 0; background: var(--pine); border-radius: var(--radius); }
-.envelope .flap { position: absolute; top: 0; left: 0; right: 0; height: 130px; background: #2a5342; clip-path: polygon(0 0, 100% 0, 50% 100%); transform-origin: top; transition: transform .5s ease; z-index: 3; }
-.envelope .seal { position: absolute; top: 96px; left: calc(50% - 22px); width: 44px; height: 44px; border-radius: 50%; background: var(--berry); z-index: 4; transition: opacity .2s; display: grid; place-items: center; color: #fff; font-family: 'Young Serif', serif; }
-.envelope .hint { position: absolute; bottom: 14px; left: 0; right: 0; text-align: center; color: #cfe0d6; z-index: 4; font-size: .9rem; }
+.envelope { position: relative; display: block; width: 100%; max-width: 420px; height: 300px; margin: 1.5rem auto 0; padding: 0; border: 0; background: none; perspective: 900px; cursor: pointer; }
+/* Layers, back to front: flap (when open) < tag < front of envelope < flap and seal (when closed). */
+.envelope .body { position: absolute; inset: 110px 0 0; background: var(--pine); border-radius: var(--radius); z-index: 3; }
+.envelope .flap { position: absolute; top: 110px; left: 0; right: 0; height: 100px; background: #2a5342; clip-path: polygon(0 0, 100% 0, 50% 100%); transform-origin: top; transition: transform .5s ease; z-index: 4; }
+.envelope .seal { position: absolute; top: 188px; left: calc(50% - 22px); width: 44px; height: 44px; border-radius: 50%; background: var(--berry); z-index: 5; transition: opacity .2s; display: grid; place-items: center; color: #fff; font-family: 'Young Serif', serif; }
+.envelope .hint { position: absolute; bottom: 14px; left: 0; right: 0; text-align: center; color: #cfe0d6; z-index: 5; font-size: .9rem; transition: opacity .2s; }
 .envelope.open .flap { transform: rotateX(180deg); z-index: 1; }
 .envelope.open .seal, .envelope.open .hint { opacity: 0; }
-.tag { position: absolute; left: 10%; right: 10%; top: 70px; bottom: 20px; background: var(--kraft); color: var(--ink); border-radius: 4px; z-index: 2; padding: 1.4rem 1rem 1rem; text-align: center; transition: transform .6s ease .15s; transform: translateY(0); display: flex; flex-direction: column; justify-content: center; }
+/* The tag starts hidden behind the front of the envelope, so the name is not visible (or readable by a screen reader) until opened. */
+.tag { position: absolute; left: 10%; right: 10%; top: 125px; height: 160px; background: var(--kraft); color: var(--ink); border-radius: 4px; z-index: 2; padding: 1.6rem 1rem 1rem; text-align: center; transition: transform .6s ease .15s; display: flex; flex-direction: column; justify-content: flex-start; visibility: hidden; }
 .tag::before { content: ''; position: absolute; top: 10px; left: calc(50% - 7px); width: 14px; height: 14px; border-radius: 50%; background: var(--snow); }
 .tag .to { font-size: .85rem; }
 .tag .name { font-family: 'Young Serif', serif; font-size: 1.8rem; line-height: 1.1; overflow-wrap: anywhere; }
-.envelope.open .tag { transform: translateY(-62px); z-index: 5; }
+.envelope.open .tag { transform: translateY(-125px); visibility: visible; }
 .revealed { margin-top: 1rem; }
 @media (prefers-reduced-motion: reduce) { .envelope .flap, .tag, .envelope .seal { transition: none; } }
