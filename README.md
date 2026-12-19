@@ -200,3 +200,159 @@ npm test
 - **`repo-dynamo.test.js`:** request shapes for conditional updates, `putIfAbsent` conflict handling, 25-item batch chunking with retry of unprocessed items, and query pagination using a fake document client.
 
 Note: automated tests do not cover the browser UI or live AWS services — see the deployment smoke test below.
+
+## Deploy to AWS
+
+Expect ~45–60 minutes for a first-time setup. Everything except Amplify Hosting is provisioned from `template.yaml` via AWS SAM.
+
+### 1. Prepare account and tools
+
+1. Avoid using the root account for daily work — create an IAM Identity Center user (recommended) or MFA-protected IAM admin user.
+2. Add a small monthly AWS Budgets alert (e.g. $5 USD).
+3. Choose a region that supports Cognito, Lambda, DynamoDB, and Amplify (examples use `ap-south-1`).
+4. Install **AWS CLI v2**, **AWS SAM CLI**, and **Node.js 22+**, then authenticate:
+
+```bash
+aws --version && sam --version && node --version
+aws configure sso      # or: aws configure
+aws sts get-caller-identity
+```
+
+### 2. Test and deploy the backend
+
+```bash
+cd backend && npm install && npm test && cd ..
+sam build
+sam deploy --guided
+```
+
+Suggested prompts:
+
+| Prompt | Value |
+| --- | --- |
+| Stack Name | `secret-santa-sorted` |
+| AWS Region | `ap-south-1` |
+| FrontendOrigin | `http://localhost:8787` (updated after Amplify deploy) |
+| Confirm changes before deploy | `y` |
+| Allow SAM CLI IAM role creation | `y` |
+| Disable rollback | `n` |
+| Save arguments to `samconfig.toml` | `y` |
+
+Inspect the stack outputs:
+
+```bash
+aws cloudformation describe-stacks --stack-name secret-santa-sorted \
+  --query "Stacks[0].Outputs" --output table
+```
+
+Save `ApiUrl`, `UserPoolId`, `UserPoolClientId`, and `Region`. The DynamoDB table uses `DeletionPolicy: Retain` so deleting the stack does not wipe data.
+
+### 3. Smoke-test the API
+
+```bash
+API=<ApiUrl>
+CLIENT=<UserPoolClientId>
+POOL=<UserPoolId>
+
+# Expect 401 without token
+curl -i "$API/groups"
+
+# Create a confirmed test user and fetch an ID token
+aws cognito-idp sign-up --client-id "$CLIENT" --username test1@example.com \
+  --password 'Test1234x' --user-attributes Name=name,Value=Tester
+aws cognito-idp admin-confirm-sign-up --user-pool-id "$POOL" --username test1@example.com
+TOKEN=$(aws cognito-idp initiate-auth --client-id "$CLIENT" --auth-flow USER_PASSWORD_AUTH \
+  --auth-parameters USERNAME=test1@example.com,PASSWORD='Test1234x' \
+  --query AuthenticationResult.IdToken --output text)
+
+# Expect [] and then { groupId, joinCode }
+curl -s -H "Authorization: $TOKEN" "$API/groups"
+curl -s -X POST -H "Authorization: $TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"Smoke test","budget":500}' "$API/groups"
+```
+
+### 4. Host the frontend on AWS Amplify
+
+**Option A — Git-connected (recommended):**
+
+1. Push this repository to GitHub (or GitLab/Bitbucket).
+2. In the Amplify console, select **Create new app → Host web app**, connect your repo and `main` branch.
+3. Enable monorepo mode with app root `frontend` (Amplify picks up `amplify.yml`).
+4. Add environment variables:
+   - `API_URL` — `ApiUrl` output (no trailing slash)
+   - `COGNITO_REGION` — e.g. `ap-south-1`
+   - `USER_POOL_CLIENT_ID` — `UserPoolClientId` output
+5. Deploy and note the generated domain (e.g. `https://main.d1a2b3c4d5.amplifyapp.com`).
+
+**Option B — Manual CLI zip upload:**
+
+```bash
+cd frontend
+API_URL=<ApiUrl> COGNITO_REGION=ap-south-1 USER_POOL_CLIENT_ID=<UserPoolClientId> node gen-config.js
+zip -r ../site.zip . -x gen-config.js
+cd ..
+
+APP=$(aws amplify create-app --name secret-santa-sorted --query app.appId --output text)
+aws amplify create-branch --app-id "$APP" --branch-name main
+aws amplify create-deployment --app-id "$APP" --branch-name main > deploy.json
+curl -T site.zip -H 'Content-Type: application/zip' "$(node -pe 'require("./deploy.json").zipUploadUrl')"
+aws amplify start-deployment --app-id "$APP" --branch-name main --job-id "$(node -pe 'require("./deploy.json").jobId')"
+aws amplify get-app --app-id "$APP" --query app.defaultDomain --output text
+```
+
+### 5. Update CORS to match your Amplify URL
+
+```bash
+sam deploy --parameter-overrides FrontendOrigin=https://main.<defaultDomain>
+```
+
+Match the exact origin (`https`, no trailing slash). Repeat if you attach a custom domain.
+
+### 6. End-to-end verification
+
+1. Open the Amplify URL and create accounts with real emails you can read.
+2. Confirm with the 6-digit Cognito code and sign in.
+3. Create an exchange, join with at least 3 accounts, add a rule, and run the draw.
+4. Open each account's envelope, then remove one participant and verify remaining matches stay valid.
+
+## Cost and security checklist
+
+- **Pay-per-use:** Lambda, API Gateway HTTP API, DynamoDB on-demand, Cognito, and Amplify keep costs minimal for small groups; HTTP API throttling is capped at `25 req/s` (`burst 50`).
+- **CORS:** restricted strictly to `FrontendOrigin`.
+- **Auth & IAM:** every route requires a valid Cognito ID token; the Lambda execution role only has CRUD access to its own DynamoDB table.
+- **Data protection:** DynamoDB encryption at rest and point-in-time recovery (PITR) are enabled.
+- **Frontend:** no secrets are stored client-side; run `npm audit` in `backend/` periodically.
+
+## Operations and troubleshooting
+
+- **Logs:** CloudWatch log group `/aws/lambda/secret-santa-sorted-ApiFunction-...` (search `"Unhandled error"`).
+- **Log retention:** set CloudWatch retention (e.g. 30 days) so logs aren't retained indefinitely.
+- **Updates:** run tests, then `sam build && sam deploy` for backend; `git push` (or re-upload zip) for frontend.
+
+| Symptom | Likely cause and fix |
+| --- | --- |
+| Browser CORS error | `FrontendOrigin` does not match the exact site origin; redeploy Step 5 |
+| Every API call returns 401 | Wrong token type or `clientId`; API expects a Cognito **ID token** |
+| Confirmation email missing | Check spam or Cognito's daily limit; confirm manually with `admin-confirm-sign-up` |
+| `Wrong email or password` for new user | Account unconfirmed or password misses policy (8+ chars, upper, lower, number) |
+| API returns 500 | Check CloudWatch Lambda logs for `"Unhandled error"` |
+| `sam build` fails on esbuild | Run `npm install` inside `backend/` |
+| Amplify build fails (`Missing environment variable`) | Set `API_URL`, `COGNITO_REGION`, and `USER_POOL_CLIENT_ID` in Amplify |
+| Blank page | Open DevTools console — empty `config.js` means `gen-config.js` didn't run |
+
+## Teardown
+
+```bash
+sam delete --stack-name secret-santa-sorted
+aws amplify delete-app --app-id <APP>
+```
+
+The DynamoDB table is retained intentionally; delete it manually in the DynamoDB console when you no longer need the data.
+
+## Roadmap
+
+- Email notifications when a draw completes or repairs (Amazon SES)
+- Field-level KMS encryption of `recipientId` so table readers cannot see assignments
+- "Do not repeat last year" rule import
+- Anonymous Q&A messaging between giver and recipient
+- Password reset flow in the UI
