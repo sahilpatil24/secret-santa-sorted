@@ -1,0 +1,22 @@
+# For manual (CLI zip) Amplify deployments, which do not read amplify.yml:
+#   aws amplify update-app --app-id <APP> --custom-headers file://scripts/amplify-custom-headers.yml
+# Git-connected deployments get the same headers from amplify.yml. Keep the two in step.
+customHeaders:
+  - pattern: '**'
+    headers:
+      - key: Strict-Transport-Security
+        value: 'max-age=31536000; includeSubDomains'
+      - key: X-Content-Type-Options
+        value: nosniff
+      - key: X-Frame-Options
+        value: DENY
+      - key: Referrer-Policy
+        value: no-referrer
+      - key: Permissions-Policy
+        value: 'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
+      - key: Cross-Origin-Opener-Policy
+        value: same-origin
+  - pattern: '/vendor/**'
+    headers:
+      - key: Cache-Control
+        value: 'public, max-age=86400'

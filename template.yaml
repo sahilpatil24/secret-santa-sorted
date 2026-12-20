@@ -1,12 +1,31 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: Secret Santa, Sorted - Cognito, HTTP API, Lambda, DynamoDB (frontend is hosted on Amplify)
+Description: Secret Santa, Sorted - Cognito (hosted sign-in), HTTP API, Lambda, DynamoDB, KMS (frontend is hosted on Amplify)
 
 Parameters:
   FrontendOrigin:
     Type: String
     Default: 'http://localhost:8787'
-    Description: Origin allowed by CORS, e.g. https://main.d1234abcd.amplifyapp.com (no trailing slash). Can hold your custom domain later.
+    Description: Origin of the website, e.g. https://main.d1234abcd.amplifyapp.com (no trailing slash). Used for CORS and as the sign-in return address.
+  ExtraOrigin:
+    Type: String
+    Default: ''
+    Description: Optional second origin, e.g. http://localhost:8787 to run the site locally against this stack. Leave empty in production.
+  AuthDomainPrefix:
+    Type: String
+    AllowedPattern: '^[a-z0-9]([a-z0-9-]{1,60}[a-z0-9])$'
+    ConstraintDescription: 3 to 62 lower-case letters, numbers or hyphens. Must not contain the words aws, amazon or cognito.
+    Description: Prefix of the Cognito sign-in domain (https://<prefix>.auth.<region>.amazoncognito.com). Must be unique across AWS in the region, e.g. santa-yourname-4821.
+  ApiRateLimit:
+    Type: Number
+    Default: 100
+    Description: Sustained requests per second for the whole API. The group screen polls every 5 seconds per open tab, so size for concurrent users / 5.
+  ApiBurstLimit:
+    Type: Number
+    Default: 200
+
+Conditions:
+  HasExtraOrigin: !Not [!Equals [!Ref ExtraOrigin, '']]
 
 Resources:
   Table:
@@ -21,10 +40,63 @@ Resources:
       KeySchema:
         - { AttributeName: pk, KeyType: HASH }
         - { AttributeName: sk, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       SSESpecification:
         SSEEnabled: true
+
+  # Wraps the per-group data keys that encrypt every assignment. The key policy deliberately gives nobody except the
+  # API function's role permission to use the key for cryptography. Account administrators can manage the key but
+  # cannot decrypt with it unless they first change the key policy, which is recorded in CloudTrail.
+  AssignmentKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub '${AWS::StackName} - wraps the data keys that encrypt gift assignments'
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ManageKeyButNotUseIt
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - kms:CreateAlias
+              - kms:Describe*
+              - kms:Enable*
+              - kms:List*
+              - kms:PutKeyPolicy
+              - kms:Update*
+              - kms:Revoke*
+              - kms:Disable*
+              - kms:Get*
+              - kms:Delete*
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+            Resource: '*'
+          - Sid: OnlyTheApiFunctionMayUseIt
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - kms:GenerateDataKey
+              - kms:Decrypt
+            Resource: '*'
+            Condition:
+              ArnEquals:
+                'aws:PrincipalArn': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-api-role'
+
+  AssignmentKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${AWS::StackName}-assignments'
+      TargetKeyId: !Ref AssignmentKey
 
   UserPool:
     Type: AWS::Cognito::UserPool
@@ -32,11 +104,13 @@ Resources:
       UserPoolName: !Sub '${AWS::StackName}-users'
       UsernameAttributes: [email]
       AutoVerifiedAttributes: [email]
+      MfaConfiguration: OPTIONAL
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
       Schema:
         - { Name: name, AttributeDataType: String, Mutable: true, Required: false }
       Policies:
         PasswordPolicy:
-          MinimumLength: 8
+          MinimumLength: 10
           RequireLowercase: true
           RequireUppercase: true
           RequireNumbers: true
@@ -45,29 +119,56 @@ Resources:
         RecoveryMechanisms:
           - { Name: verified_email, Priority: 1 }
 
+  # Hosted sign-in pages: sign-up, email confirmation, password reset and optional authenticator-app MFA.
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Ref AuthDomainPrefix
+
   UserPoolClient:
     Type: AWS::Cognito::UserPoolClient
     Properties:
       UserPoolId: !Ref UserPool
       GenerateSecret: false
       PreventUserExistenceErrors: ENABLED
-      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      EnableTokenRevocation: true
+      SupportedIdentityProviders: [COGNITO]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs:
+        - !Sub '${FrontendOrigin}/'
+        - !If [HasExtraOrigin, !Sub '${ExtraOrigin}/', !Ref 'AWS::NoValue']
+      LogoutURLs:
+        - !Sub '${FrontendOrigin}/'
+        - !If [HasExtraOrigin, !Sub '${ExtraOrigin}/', !Ref 'AWS::NoValue']
+      # Passwords never reach our own code. ADMIN_USER_PASSWORD_AUTH is only usable with AWS credentials (for tests).
+      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
       AccessTokenValidity: 60
       IdTokenValidity: 60
-      RefreshTokenValidity: 30
+      RefreshTokenValidity: 1
       TokenValidityUnits: { AccessToken: minutes, IdToken: minutes, RefreshToken: days }
 
   HttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
       CorsConfiguration:
-        AllowOrigins: [!Ref FrontendOrigin]
+        AllowOrigins:
+          - !Ref FrontendOrigin
+          - !If [HasExtraOrigin, !Ref ExtraOrigin, !Ref 'AWS::NoValue']
         AllowMethods: [GET, POST, PUT, DELETE, OPTIONS]
         AllowHeaders: [authorization, content-type]
         MaxAge: 600
       DefaultRouteSettings:
-        ThrottlingBurstLimit: 50
-        ThrottlingRateLimit: 25
+        ThrottlingBurstLimit: !Ref ApiBurstLimit
+        ThrottlingRateLimit: !Ref ApiRateLimit
+      # Join codes are guessable in principle, so joining gets its own tighter ceiling (the app also limits wrong
+      # guesses per user). HTTP APIs cannot use AWS WAF directly; see docs/AWS_GUIDE.md for the CloudFront option.
+      RouteSettings:
+        'POST /groups/join':
+          ThrottlingBurstLimit: 10
+          ThrottlingRateLimit: 5
       Auth:
         DefaultAuthorizer: CognitoJwt
         Authorizers:
@@ -76,6 +177,33 @@ Resources:
             JwtConfiguration:
               issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
               audience: [!Ref UserPoolClient]
+
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-api-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: data-and-keys
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query, dynamodb:BatchWriteItem]
+                Resource: !GetAtt Table.Arn
+              - Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource: !GetAtt AssignmentKey.Arn
+              - Effect: Allow
+                Action: cognito-idp:AdminDeleteUser
+                Resource: !GetAtt UserPool.Arn
 
   ApiFunction:
     Type: AWS::Serverless::Function
@@ -96,13 +224,13 @@ Resources:
       Architectures: [arm64]
       MemorySize: 256
       Timeout: 15
+      Role: !GetAtt ApiRole.Arn
       Environment:
         Variables:
           TABLE_NAME: !Ref Table
+          KMS_KEY_ID: !Ref AssignmentKey
+          USER_POOL_ID: !Ref UserPool
           NODE_OPTIONS: --enable-source-maps
-      Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref Table
       Events:
         Any:
           Type: HttpApi
@@ -110,10 +238,19 @@ Resources:
             ApiId: !Ref HttpApi
             Path: /{proxy+}
             Method: ANY
+        JoinGroup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /groups/join
+            Method: POST
 
 Outputs:
   ApiUrl:
     Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  AuthDomain:
+    Description: Value for COGNITO_DOMAIN in Amplify
+    Value: !Sub 'https://${AuthDomainPrefix}.auth.${AWS::Region}.amazoncognito.com'
   UserPoolId:
     Value: !Ref UserPool
   UserPoolClientId:
@@ -122,3 +259,5 @@ Outputs:
     Value: !Ref AWS::Region
   TableName:
     Value: !Ref Table
+  KmsKeyId:
+    Value: !Ref AssignmentKey

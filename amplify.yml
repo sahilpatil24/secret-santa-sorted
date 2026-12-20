@@ -5,6 +5,8 @@ applications:
       phases:
         build:
           commands:
+            # Writes config.js from environment variables, adds the Content-Security-Policy, and fails the build
+            # with a clear message if frontend/vendor (three.js) is incomplete.
             - node gen-config.js
       artifacts:
         baseDirectory: .
@@ -12,3 +14,22 @@ applications:
           - '**/*'
       cache:
         paths: []
+      customHeaders:
+        - pattern: '**'
+          headers:
+            - key: Strict-Transport-Security
+              value: 'max-age=31536000; includeSubDomains'
+            - key: X-Content-Type-Options
+              value: nosniff
+            - key: X-Frame-Options
+              value: DENY
+            - key: Referrer-Policy
+              value: no-referrer
+            - key: Permissions-Policy
+              value: 'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
+            - key: Cross-Origin-Opener-Policy
+              value: same-origin
+        - pattern: '/vendor/**'
+          headers:
+            - key: Cache-Control
+              value: 'public, max-age=86400'
