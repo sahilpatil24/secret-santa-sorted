@@ -26,7 +26,7 @@ export function createRevealGift(tweens) {
 
   // light from inside the box
   const beam = new THREE.Mesh(
-    new THREE.CylinderGeometry(S * 0.5, S * 0.85, 6, 32, 1, true),
+    new THREE.CylinderGeometry(S * 0.5, S * 0.85, 4.5, 32, 1, true),
     new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
       uniforms: { uOpen: { value: 0 } },
@@ -34,7 +34,7 @@ export function createRevealGift(tweens) {
       fragmentShader: 'uniform float uOpen; varying vec2 vUv; void main(){ float a = pow(vUv.y, 1.4) * 0.5 * uOpen; gl_FragColor = vec4(1.0, 0.82, 0.45, a); }',
     }),
   );
-  beam.position.y = H + 3; group.add(beam);
+  beam.position.y = H + 2.25; group.add(beam);
   const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color: 0xffc766, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0 }));
   glow.scale.set(6, 6, 1); glow.position.y = H + 0.6; group.add(glow);
   const inner = new THREE.PointLight(0xffc766, 0, 9, 1.4); inner.position.y = H + 0.4; group.add(inner);
@@ -84,8 +84,8 @@ export function createRevealGift(tweens) {
       inner.intensity = 50 * clamp(k, 0, 1);
       if (tag.visible) {
         const e = clamp(k, 0, 1);
-        tag.position.set(0, lerp(H * 0.4, H + 2.9, e) + Math.sin(t * 1.6) * 0.07 * e, lerp(0, 0.55, e));
-        tag.scale.setScalar(Math.max(0.001, e));
+        tag.position.set(0, lerp(H * 0.4, H + 2.9, e) + Math.sin(t * 1.6) * 0.07 * e, lerp(0, 1.0, e));
+        tag.scale.setScalar(Math.max(0.001, e * 1.3));
         tag.rotation.set(-0.06 + pointer.y * 0.1, pointer.x * 0.35 + Math.sin(t * 0.9) * 0.05, Math.sin(t * 1.2) * 0.03);
       }
     },

@@ -29,7 +29,7 @@ export function createTree() {
   // ground disc that fades into the night, plus a soft contact shadow
   const ground = new THREE.Mesh(
     new THREE.CircleGeometry(15, 64),
-    new THREE.MeshStandardMaterial({ color: 0xe4eef6, roughness: 1, transparent: true, alphaMap: glowTexture([[0, '#fff'], [0.45, '#bbb'], [1, '#000']]), depthWrite: false }),
+    new THREE.MeshStandardMaterial({ color: 0x7f93a6, roughness: 1, transparent: true, alphaMap: glowTexture([[0, '#fff'], [0.45, '#bbb'], [1, '#000']]), depthWrite: false }),
   );
   ground.rotation.x = -Math.PI / 2; ground.position.y = -0.01;
   const shadow = new THREE.Mesh(new THREE.CircleGeometry(3.2, 48), new THREE.MeshBasicMaterial({ color: 0x000a14, transparent: true, opacity: 0.55, alphaMap: glowTexture([[0, '#fff'], [0.6, '#888'], [1, '#000']]), depthWrite: false }));
@@ -53,8 +53,8 @@ export function createTree() {
   const starGeo = new THREE.ExtrudeGeometry(new THREE.Shape(pts), { depth: 0.12, bevelEnabled: true, bevelSize: 0.04, bevelThickness: 0.04, bevelSegments: 2 }); starGeo.translate(0, 0, -0.06);
   const star = new THREE.Mesh(starGeo, new THREE.MeshStandardMaterial({ color: 0xffd166, emissive: 0xffb300, emissiveIntensity: 2.2, roughness: 0.3, metalness: 0.4 }));
   star.position.y = 5.42; star.userData = { kind: 'star' }; spin.add(star); pickables.push(star);
-  const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color: 0xffc34d, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.9 }));
-  halo.scale.set(2.6, 2.6, 1); halo.position.y = 5.42; spin.add(halo);
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color: 0xffc34d, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.5 }));
+  halo.scale.set(1.3, 1.3, 1); halo.position.y = 5.42; spin.add(halo);
   const starLight = new THREE.PointLight(0xffc766, 26, 12, 1.6); starLight.position.set(0, 5.2, 0.6); spin.add(starLight);
 
   // ornaments
@@ -95,8 +95,9 @@ export function createTree() {
   layout.forEach(([x, z, w, h, d, rot], i) => {
     const [b, r] = GIFT_COLORS[i % GIFT_COLORS.length];
     const gift = makeGiftBox(w, h, d, b, r); gift.position.set(x, 0, z); gift.rotation.y = rot;
+    const parts = gift.userData.parts;
     gift.userData = { kind: 'gift', baseY: 0, hop: 0, phase: i };
-    for (const part of gift.userData.parts) { part.userData = { kind: 'gift', owner: gift }; pickables.push(part); }
+    for (const part of parts) { part.userData = { kind: 'gift', owner: gift }; pickables.push(part); }
     gifts.add(gift);
   });
 
@@ -107,7 +108,7 @@ export function createTree() {
     group, spin, ornaments, gifts, pickables, star, halo, starLight, garlandMat,
     update(t, dt, motion) {
       if (motion) spin.rotation.y += dt * 0.12;
-      star.rotation.y = t * 0.9; halo.material.opacity = 0.75 + Math.sin(t * 2.4) * 0.15; starLight.intensity = 24 + Math.sin(t * 3.1) * 3;
+      star.rotation.y = t * 0.9; halo.material.opacity = 0.3 + Math.sin(t * 2.4) * 0.08; starLight.intensity = 24 + Math.sin(t * 3.1) * 3;
       garlandMat.uniforms.uTime.value = t;
       for (const o of ornaments) {
         const u = o.userData; const s = o.scale.x; o.scale.setScalar(s + (u.target - s) * Math.min(1, dt * 12));

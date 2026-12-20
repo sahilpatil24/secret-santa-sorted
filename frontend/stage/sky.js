@@ -75,10 +75,10 @@ export function createSky({ snowCount = 2200, starCount = 700 } = {}) {
         p.xy += normalize(d + vec2(1e-4)) * exp(-dist * dist * 0.30) * 1.5;
         vec4 mv = modelViewMatrix * vec4(p, 1.0);
         gl_Position = projectionMatrix * mv;
-        gl_PointSize = sz * uPx * (240.0 / -mv.z);
+        gl_PointSize = sz * uPx * (42.0 / -mv.z);
         vA = smoothstep(-3.0, -1.2, p.y) * clamp(sz * 0.55, 0.3, 1.0);
       }`,
-    fragmentShader: 'varying float vA; void main(){ float d = length(gl_PointCoord - 0.5); float a = smoothstep(0.5, 0.08, d) * vA; if (a < 0.01) discard; gl_FragColor = vec4(0.92, 0.97, 1.0, a); }',
+    fragmentShader: 'varying float vA; void main(){ float d = length(gl_PointCoord - 0.5); float a = smoothstep(0.5, 0.08, d) * vA; if (a < 0.01) discard; gl_FragColor = vec4(0.92, 0.97, 1.0, a * 0.8); }',
   });
   const snow = new THREE.Points(ng, snowMat); snow.frustumCulled = false; snow.renderOrder = 5;
   group.add(snow);

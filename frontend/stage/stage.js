@@ -23,7 +23,7 @@ export function createStage(canvas) {
   try { renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' }); } catch { return null; }
   const params = new URLSearchParams(location.search);
   const quality = { px: Math.min(window.devicePixelRatio || 1, coarse ? 1.5 : 2), bloom: params.get('q') !== 'low', govern: params.get('q') !== 'high' };
-  renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 0.95;
   renderer.setPixelRatio(quality.px);
 
   const scene = new THREE.Scene();
@@ -31,8 +31,8 @@ export function createStage(canvas) {
   const camBase = new THREE.Vector3(0, 2.7, 12.5); const lookAt = new THREE.Vector3(0, 2.3, 0);
   camera.position.copy(camBase);
 
-  scene.add(new THREE.HemisphereLight(0x9fc6ff, 0x0b1f18, 0.6));
-  const moon = new THREE.DirectionalLight(0xbfd8ff, 1.15); moon.position.set(-5, 9, 7); scene.add(moon);
+  scene.add(new THREE.HemisphereLight(0x9fc6ff, 0x0b1f18, 0.38));
+  const moon = new THREE.DirectionalLight(0xbfd8ff, 0.9); moon.position.set(-5, 9, 7); scene.add(moon);
 
   const tweens = new Tweens();
   const sky = createSky({ snowCount: coarse ? 1300 : 2200, starCount: coarse ? 420 : 700 }); scene.add(sky.group);
@@ -47,7 +47,7 @@ export function createStage(canvas) {
   // post-processing: bloom makes the lights, star and snow glow
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
-  const bloom = new UnrealBloomPass(new THREE.Vector2(512, 512), 0.62, 0.7, 0.62); composer.addPass(bloom);
+  const bloom = new UnrealBloomPass(new THREE.Vector2(512, 512), 0.5, 0.5, 0.86); composer.addPass(bloom);
   composer.addPass(new OutputPass());
   const bloomBase = { v: 0.62 };
 
@@ -69,7 +69,7 @@ export function createStage(canvas) {
       g.wx = wide ? visW * 0.3 : 0; g.wy = wide ? 0 : 2.2; g.wz = -7; g.ws = wide ? 0.8 : 0.5;
       g.gx = 0; g.gy = wide ? 0.7 : 1.6; g.gs = wide ? 1 : 0.82;
     } else if (wide) {
-      g.wx = visW * (mode === 'group' ? 0.25 : 0.23); g.wy = mode === 'group' ? -0.4 : -0.15; g.wz = 0; g.ws = mode === 'group' ? 0.92 : 1;
+      g.wx = visW * (mode === 'group' ? 0.2 : 0.27); g.wy = mode === 'group' ? -0.3 : -0.15; g.wz = 0; g.ws = mode === 'group' ? 0.8 : 0.92;
     } else {
       g.wx = 0; g.wy = mode === 'group' ? 1.0 : 1.5; g.wz = -2; g.ws = mode === 'group' ? 0.66 : 0.6;
     }
@@ -118,7 +118,7 @@ export function createStage(canvas) {
       sparkles.burst(point, 36, { colors: [u.color, 0xffffff], speed: 2.4, size: 0.2 }); chime.play(u.step);
     } else if (u.kind === 'star') {
       sparkles.burst(point, 90, { colors: [0xffd166, 0xfff1c9, 0xffffff], speed: 4.2, size: 0.26, life: 1.5 }); chime.play(5, { big: true });
-      fovKick.v = 3.5; tweens.to(fovKick, { v: 0 }, 0.9, ease.outCubic); flashBloom(1.4);
+      fovKick.v = 3.5; tweens.to(fovKick, { v: 0 }, 0.9, ease.outCubic); flashBloom(0.95);
     } else if (u.kind === 'gift') {
       u.owner.userData.hop = 1; sparkles.burst(point, 40, { colors: [0xff4d6d, 0xffd166, 0x7ee0b0, 0x6fb8ff], speed: 3 }); chime.play(2);
     } else if (u.kind === 'member') {
@@ -128,9 +128,9 @@ export function createStage(canvas) {
     }
   });
 
-  function flashBloom(peak = 1.6) {
+  function flashBloom(peak = 1.0) {
     bloomBase.v = bloom.strength; bloom.strength = peak;
-    tweens.to(bloom, { strength: 0.62 }, 1.2, ease.outCubic);
+    tweens.to(bloom, { strength: 0.5 }, 1.2, ease.outCubic);
   }
 
   // ---- adaptive quality ----
@@ -158,7 +158,7 @@ export function createStage(canvas) {
     world.position.set(layoutNow.wx, layoutNow.wy, layoutNow.wz); world.scale.setScalar(layoutNow.ws);
     giftWorld.position.set(layoutNow.gx, layoutNow.gy, 0); giftWorld.scale.setScalar(layoutNow.gs);
     giftWorld.visible = layoutNow.gift > 0.02; members.group.visible = layoutNow.ring > 0.02;
-    tree.gifts.visible = layoutNow.gift < 0.5;
+    tree.gifts.visible = layoutNow.gift < 0.5 && layoutNow.ring < 0.5;
 
     const par = motion ? 1 : 0;
     camera.position.set(camBase.x + pointer.sx * 0.9 * par + (rand(-1, 1) * shake.a), camBase.y + pointer.sy * 0.45 * par + (rand(-1, 1) * shake.a), camBase.z);
@@ -179,10 +179,12 @@ export function createStage(canvas) {
   const api = {
     setScene(name) { if (mode === name) return; mode = name; setHover(null); computeLayout(); },
     setMembers(list, opts) {
+      const initial = members.items.size === 0;
       const fresh = members.set(list, opts);
-      fresh.forEach((it, n) => setTimeout(() => {
+      fresh.slice(0, initial ? 8 : 4).forEach((it, n) => setTimeout(() => {
         members.popPosition(it, tmpV);
-        sparkles.burst(tmpV, 28, { colors: [0xffd166, 0xffffff, 0x7ee0b0], speed: 2.2 }); chime.play(n + 1);
+        sparkles.burst(tmpV, 28, { colors: [0xffd166, 0xffffff, 0x7ee0b0], speed: 2.2 });
+        if (!initial) chime.play(n + 1); // a new person arriving gets a chime; the first render stays quiet
       }, 250 + n * 140));
       return fresh.length;
     },
@@ -193,7 +195,7 @@ export function createStage(canvas) {
         const p = gift.topWorld(new THREE.Vector3());
         sparkles.burst(p, 110, { colors: [0xffd166, 0xfff1c9, 0xff6b81, 0x7ee0b0], speed: 4.6, size: 0.28, life: 1.6, up: 0.6 });
         confetti.burst(p, 150, { spread: 4.2, up: 6.5, area: 0.4 });
-        flashBloom(1.9); chime.play(0, { big: true }); shake.a = 0.07; tweens.to(shake, { a: 0 }, 0.6, ease.outCubic);
+        flashBloom(1.05); chime.play(0, { big: true }); shake.a = 0.07; tweens.to(shake, { a: 0 }, 0.6, ease.outCubic);
       }, 280);
     },
     closeGift() { gift.close(); },
@@ -203,7 +205,7 @@ export function createStage(canvas) {
       const top = new THREE.Vector3(0, 7, 1); const at = world.localToWorld(top.clone());
       confetti.burst(at, 160, { spread: 6, up: 2, area: 3.5 });
       sparkles.burst(world.localToWorld(new THREE.Vector3(0, 5.4, 0)), 100, { colors: [0xffd166, 0xffffff, 0xff6b81], speed: 4.5, life: 1.6 });
-      flashBloom(1.5); chime.play(4, { big: true });
+      flashBloom(1.0); chime.play(4, { big: true });
     },
     pulse() { sparkles.burst(world.localToWorld(new THREE.Vector3(0, 5.4, 0)), 50, { colors: [0xffd166, 0xffffff], speed: 3 }); chime.play(6); },
     setSound(on) { chime.enabled = !!on; },
