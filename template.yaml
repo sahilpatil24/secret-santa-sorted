@@ -150,7 +150,11 @@ Resources:
         - !If [HasExtraOrigin, !Sub "${ExtraOrigin}/", !Ref "AWS::NoValue"]
       # Passwords never reach our own code. ADMIN_USER_PASSWORD_AUTH is only usable with AWS credentials (for tests).
       ExplicitAuthFlows:
-        [ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
+        [
+          ALLOW_USER_SRP_AUTH,
+          ALLOW_REFRESH_TOKEN_AUTH,
+          ALLOW_ADMIN_USER_PASSWORD_AUTH,
+        ]
       AccessTokenValidity: 60
       IdTokenValidity: 60
       RefreshTokenValidity: 1

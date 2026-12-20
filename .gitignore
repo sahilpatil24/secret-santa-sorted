@@ -3,3 +3,4 @@ node_modules/
 frontend/config.js.local
 *.log
 .DS_Store
+ss.txt

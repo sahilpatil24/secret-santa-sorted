@@ -1,7 +1,6 @@
 // Run by Amplify at build time (see amplify.yml). From environment variables it writes config.js, adds a
-// Content-Security-Policy to index.html with the exact API and sign-in origins, and checks that the vendored
-// three.js files are present (a missing file would otherwise give a blank page).
-// Set DISABLE_CSP=1 in Amplify to switch the policy off if it ever blocks something legitimate.
+// Content-Security-Policy to index.html with the exact API and Cognito origins, and checks that the vendored
+// three.js files are present.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { buildConfig, buildCsp, injectCsp, missingVendorFiles } from './build-lib.js';
 
@@ -17,7 +16,7 @@ try {
     console.log('DISABLE_CSP=1: not adding a Content-Security-Policy');
   } else {
     const html = readFileSync('index.html', 'utf8');
-    writeFileSync('index.html', injectCsp(html, buildCsp({ apiUrl: cfg.apiUrl, authDomain: cfg.authDomain, html })));
+    writeFileSync('index.html', injectCsp(html, buildCsp({ apiUrl: cfg.apiUrl, region: cfg.region, html })));
     console.log('Content-Security-Policy added to index.html');
   }
 } catch (e) {

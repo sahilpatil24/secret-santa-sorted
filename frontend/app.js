@@ -1,5 +1,7 @@
 // Secret Santa, Sorted - frontend. No build step, no dependencies.
 // All user-supplied text is inserted with textContent (never innerHTML), so names and wishlists cannot inject markup.
+import * as CognitoMod from './vendor/cognito-srp.min.js';
+const Cognito = CognitoMod.CognitoUserPool ? CognitoMod : (CognitoMod.default ?? CognitoMod);
 const cfg = window.CONFIG ?? {};
 const SESSION_KEY = 'santa.session';
 
@@ -87,80 +89,77 @@ function confirmButton(label, confirmLabel, action, cls = '') {
 }
 
 /* ---------- session and sign-in ---------- */
-// Sign-in happens on Cognito's hosted pages (authorization code flow with PKCE), so passwords never touch this app.
-// The ID token lives in sessionStorage (this tab only). No refresh token is kept: when the token is about to expire
-// we send the browser through the hosted sign-in again, which is instant while the Cognito session is still valid.
-const PKCE_KEY = 'santa.pkce';
+// Zero-knowledge SRP authentication against Amazon Cognito: the password never leaves the browser in plaintext.
+// The ID token lives in sessionStorage (this tab only).
 const loadSession = () => { try { return JSON.parse(sessionStorage.getItem(SESSION_KEY)); } catch { return null; } };
 const saveSession = (s) => sessionStorage.setItem(SESSION_KEY, JSON.stringify(s));
 const clearSession = () => sessionStorage.removeItem(SESSION_KEY);
+const authConfigured = () => Boolean(cfg.userPoolId && cfg.clientId);
+const userPool = () => new Cognito.CognitoUserPool({ UserPoolId: cfg.userPoolId, ClientId: cfg.clientId });
 
 function jwtClaims(token) {
   const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
   return JSON.parse(decodeURIComponent(escape(atob(part))));
 }
 
-const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const randomString = (n) => b64url(crypto.getRandomValues(new Uint8Array(n)));
-const redirectUri = () => `${location.origin}${location.pathname}`;
-const authConfigured = () => Boolean(cfg.authDomain && cfg.clientId);
-// Navigation goes through one function so tests can observe it (window.santaNavigate is only ever set by tests).
-const go = (url) => (typeof window.santaNavigate === 'function' ? window.santaNavigate(url) : location.assign(url));
-
-async function startLogin({ signup = false } = {}) {
-  if (!authConfigured()) throw new Error('Sign-in is not configured for this site yet.');
-  const verifier = randomString(48);
-  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
-  const state = randomString(16);
-  sessionStorage.setItem(PKCE_KEY, JSON.stringify({ verifier, state, returnTo: location.hash || '#/' }));
-  const q = new URLSearchParams({ response_type: 'code', client_id: cfg.clientId, redirect_uri: redirectUri(), scope: 'openid email profile', state, code_challenge: challenge, code_challenge_method: 'S256' });
-  go(`${cfg.authDomain}/${signup ? 'signup' : 'oauth2/authorize'}?${q}`);
+function srpSignIn(email, password) {
+  return new Promise((resolve, reject) => {
+    const user = new Cognito.CognitoUser({ Username: email, Pool: userPool() });
+    const details = new Cognito.AuthenticationDetails({ Username: email, Password: password });
+    user.authenticateUser(details, {
+      onSuccess: (session) => {
+        const idToken = session.getIdToken().getJwtToken();
+        const c = jwtClaims(idToken);
+        saveSession({ idToken, exp: c.exp * 1000, name: c.name || email.split('@')[0], email });
+        resolve();
+      },
+      onFailure: (err) => reject(new Error(err.message || 'Sign-in failed.')),
+    });
+  });
 }
 
-/** Runs once at page load. If the URL carries a sign-in result, finish it. Returns true when it did. */
-async function finishLogin() {
-  const params = new URLSearchParams(location.search);
-  if (!params.has('code') && !params.has('error')) return false;
-  const saved = (() => { try { return JSON.parse(sessionStorage.getItem(PKCE_KEY)); } catch { return null; } })();
-  sessionStorage.removeItem(PKCE_KEY);
-  const back = /^#\/[\w/-]*$/.test(saved?.returnTo ?? '') ? saved.returnTo : '#/';
-  history.replaceState(null, '', `${location.pathname}${back}`); // remove the code from the address bar and history
-  if (params.has('error')) { flash(`Sign-in did not finish: ${params.get('error_description') ?? params.get('error')}`, 'error'); return true; }
-  if (!saved || saved.state !== params.get('state')) { flash('Sign-in could not be verified. Please try again.', 'error'); return true; }
-  try {
-    const res = await fetch(`${cfg.authDomain}/oauth2/token`, {
-      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'authorization_code', client_id: cfg.clientId, code: params.get('code'), redirect_uri: redirectUri(), code_verifier: saved.verifier }),
-    });
-    const data = await res.json();
-    if (!res.ok || !data.id_token) throw new Error(data.error ?? 'token exchange failed');
-    const c = jwtClaims(data.id_token);
-    saveSession({ idToken: data.id_token, exp: c.exp * 1000, name: c.name || String(c.email).split('@')[0], email: c.email });
-  } catch (e) { flash('Sign-in failed. Please try again.', 'error'); console.warn('sign-in:', e); }
-  return true;
+function srpSignUp(name, email, password) {
+  return new Promise((resolve, reject) => {
+    const attrs = [
+      new Cognito.CognitoUserAttribute({ Name: 'name', Value: name }),
+      new Cognito.CognitoUserAttribute({ Name: 'email', Value: email }),
+    ];
+    userPool().signUp(email, password, attrs, null, (err) => (err ? reject(new Error(err.message || 'Sign-up failed.')) : resolve()));
+  });
+}
+
+function srpConfirm(email, code) {
+  return new Promise((resolve, reject) => {
+    const user = new Cognito.CognitoUser({ Username: email, Pool: userPool() });
+    user.confirmRegistration(code, true, (err) => (err ? reject(new Error(err.message || 'Invalid verification code.')) : resolve()));
+  });
+}
+
+function srpResendCode(email) {
+  return new Promise((resolve, reject) => {
+    const user = new Cognito.CognitoUser({ Username: email, Pool: userPool() });
+    user.resendConfirmationCode((err) => (err ? reject(new Error(err.message || 'Could not resend code.')) : resolve()));
+  });
 }
 
 async function authHeader() {
   const s = loadSession();
   if (!s) throw new Error('Please sign in.');
   if (s.dev) return `Dev ${s.id}:${encodeURIComponent(s.name)}`;
-  if (s.exp - Date.now() < 30_000) { await reauth(); throw new Error('Your session ended. Signing you in again...'); }
+  if (s.exp - Date.now() < 30_000) { await reauth(); throw new Error('Your session ended. Please sign in again.'); }
   return s.idToken;
 }
 
-/** Token expired or rejected: go through the hosted sign-in again (instant if the Cognito session is still valid). */
 async function reauth() {
-  const s = loadSession();
-  clearSession(); renderNav();
-  if (s?.dev || !authConfigured()) return route();
-  await startLogin();
+  clearSession(); renderNav(); route();
 }
 
 function signOut() {
   const s = loadSession();
-  clearSession(); renderNav();
-  if (s?.dev || !authConfigured()) return route();
-  go(`${cfg.authDomain}/logout?${new URLSearchParams({ client_id: cfg.clientId, logout_uri: redirectUri() })}`);
+  if (authConfigured() && s?.email) {
+    try { new Cognito.CognitoUser({ Username: s.email, Pool: userPool() }).signOut(); } catch { /* ignore */ }
+  }
+  clearSession(); renderNav(); route();
 }
 
 /* ---------- API ---------- */
@@ -190,26 +189,77 @@ function renderNav() {
 }
 
 function authScreen() {
-  const field = (label, name) => [h('label', { for: name }, label), h('input', { id: name, name, type: 'text', required: true, maxlength: 40 })];
-  let panelBody;
-  if (cfg.devAuth) {
-    panelBody = h('form', { onsubmit: (e) => { e.preventDefault(); const name = e.target.elements.name.value.trim(); saveSession({ dev: true, id: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'guest', name }); renderNav(); route(); } },
-      h('p', { class: 'banner' }, 'Local test mode. Type any name to sign in as that person. Open a private window to be a second person.'),
-      field('Your name', 'name'), h('div', { class: 'row' }, h('button', { class: 'primary' }, 'Continue')));
-  } else if (!authConfigured()) {
-    panelBody = h('p', { class: 'banner warn' }, 'Sign-in is not configured for this site yet. The site owner needs to set COGNITO_DOMAIN and USER_POOL_CLIENT_ID.');
-  } else {
-    panelBody = h('div', {},
-      h('p', { class: 'muted' }, 'You sign in on a secure page run by Amazon Cognito. We never see your password. You can add an authenticator app for extra protection there.'),
-      h('div', { class: 'row' },
-        h('button', { type: 'button', class: 'primary big', onclick: () => attempt(() => startLogin()) }, 'Sign in'),
-        h('button', { type: 'button', class: 'big', onclick: () => attempt(() => startLogin({ signup: true })) }, 'Create account')));
+  let tab = 'signin';
+  let pendingEmail = '';
+  let pendingPassword = '';
+  const box = h('div', { class: 'panel' });
+
+  function renderForm() {
+    if (cfg.devAuth) {
+      return fill(box, h('form', { onsubmit: (e) => { e.preventDefault(); const name = e.target.elements.name.value.trim(); saveSession({ dev: true, id: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'guest', name }); renderNav(); route(); } },
+        h('p', { class: 'banner' }, 'Local test mode. Type any name to sign in as that person. Open a private window to be a second person.'),
+        h('label', { for: 'name' }, 'Your name'), h('input', { id: 'name', name: 'name', type: 'text', required: true, maxlength: 40 }),
+        h('div', { class: 'row' }, h('button', { class: 'primary' }, 'Continue'))));
+    }
+    if (!authConfigured()) {
+      return fill(box, h('p', { class: 'banner warn' }, 'Sign-in is not configured for this site yet. The site owner needs to set USER_POOL_ID and USER_POOL_CLIENT_ID.'));
+    }
+    if (tab === 'confirm') {
+      return fill(box, h('form', { onsubmit: (e) => attempt(async () => {
+        e.preventDefault();
+        await srpConfirm(pendingEmail, e.target.elements.code.value.trim());
+        if (pendingPassword) {
+          await srpSignIn(pendingEmail, pendingPassword);
+          renderNav(); route();
+        } else {
+          flash('Account confirmed. You can sign in now.');
+          tab = 'signin'; renderForm();
+        }
+      }) },
+        h('p', { class: 'banner' }, `We emailed a 6-digit verification code to ${pendingEmail}.`),
+        h('label', { for: 'code' }, 'Verification code'), h('input', { id: 'code', name: 'code', required: true, maxlength: 10, inputmode: 'numeric', autocomplete: 'one-time-code' }),
+        h('div', { class: 'row' },
+          h('button', { class: 'primary' }, 'Confirm and sign in'),
+          h('button', { type: 'button', class: 'quiet', onclick: () => attempt(async () => { await srpResendCode(pendingEmail); flash('Verification code resent.'); }) }, 'Resend code'),
+          h('button', { type: 'button', class: 'quiet', onclick: () => { tab = 'signin'; renderForm(); } }, 'Back'))));
+    }
+
+    const tabs = h('div', { class: 'tabs', role: 'tablist' },
+      h('button', { type: 'button', role: 'tab', 'aria-selected': String(tab === 'signin'), onclick: () => { tab = 'signin'; renderForm(); } }, 'Sign in'),
+      h('button', { type: 'button', role: 'tab', 'aria-selected': String(tab === 'signup'), onclick: () => { tab = 'signup'; renderForm(); } }, 'Create account'));
+
+    const form = tab === 'signin'
+      ? h('form', { onsubmit: (e) => attempt(async () => {
+          e.preventDefault();
+          const f = e.target.elements;
+          await srpSignIn(f.email.value.trim(), f.password.value);
+          renderNav(); route();
+        }) },
+          h('label', { for: 'email' }, 'Email'), h('input', { id: 'email', name: 'email', type: 'email', required: true, autocomplete: 'email' }),
+          h('label', { for: 'password' }, 'Password'), h('input', { id: 'password', name: 'password', type: 'password', required: true, autocomplete: 'current-password' }),
+          h('div', { class: 'row' }, h('button', { class: 'primary big' }, 'Sign in')))
+      : h('form', { onsubmit: (e) => attempt(async () => {
+          e.preventDefault();
+          const f = e.target.elements;
+          pendingEmail = f.email.value.trim();
+          pendingPassword = f.password.value;
+          await srpSignUp(f.name.value.trim(), pendingEmail, pendingPassword);
+          tab = 'confirm'; renderForm();
+        }) },
+          h('label', { for: 'name' }, 'Your name'), h('input', { id: 'name', name: 'name', required: true, maxlength: 40, autocomplete: 'name' }),
+          h('label', { for: 'email' }, 'Email'), h('input', { id: 'email', name: 'email', type: 'email', required: true, autocomplete: 'email' }),
+          h('label', { for: 'password' }, 'Password (10+ chars, upper, lower & number)'), h('input', { id: 'password', name: 'password', type: 'password', required: true, minlength: 10, autocomplete: 'new-password' }),
+          h('div', { class: 'row' }, h('button', { class: 'primary big' }, 'Create account')));
+
+    fill(box, tabs, form);
   }
+
+  renderForm();
   setScene('home');
   mount(h('div', { class: 'hero' }, h('p', { class: 'eyebrow' }, 'Private gift exchanges'), h('h1', {}, 'Who did you draw? Only you will know.')),
     h('p', { class: 'lede' }, 'Run a gift exchange for friends in different cities. Set a budget, share a wishlist privately, and let the app handle the draw, including the people who cannot draw each other.'),
     h('div', { class: 'chips' }, h('span', { class: 'chip' }, h('b', {}, '🔒'), ' Nobody sees who drew whom'), h('span', { class: 'chip' }, h('b', {}, '🧠'), ' Smart rules'), h('span', { class: 'chip' }, h('b', {}, '⚡'), ' Live updates')),
-    tilt(h('div', { class: 'panel' }, panelBody), 3),
+    tilt(box, 3),
     h('p', { class: 'hint-3d' }, '✨ The tree is alive. Click the star, the baubles and the gifts.'));
 }
 
@@ -439,4 +489,4 @@ async function route() {
   });
 }
 window.addEventListener('hashchange', route);
-finishLogin().finally(() => route());
+route();

@@ -10,16 +10,16 @@ import { buildConfig, buildCsp, importMapHash, injectCsp, missingVendorFiles } f
 
 const FRONTEND = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'frontend');
 const html = readFileSync(join(FRONTEND, 'index.html'), 'utf8').replace(/\s*<meta http-equiv="Content-Security-Policy"[^>]*>/g, '');
-const env = { API_URL: 'https://abc.execute-api.ap-south-1.amazonaws.com/', COGNITO_DOMAIN: 'https://santa-x.auth.ap-south-1.amazoncognito.com/', USER_POOL_CLIENT_ID: 'cl123' };
+const env = { API_URL: 'https://abc.execute-api.ap-south-1.amazonaws.com/', USER_POOL_ID: 'ap-south-1_TestPool', USER_POOL_CLIENT_ID: 'cl123' };
 
 test('buildConfig trims trailing slashes and requires every variable', () => {
-  assert.deepEqual(buildConfig(env), { apiUrl: 'https://abc.execute-api.ap-south-1.amazonaws.com', authDomain: 'https://santa-x.auth.ap-south-1.amazoncognito.com', clientId: 'cl123', devAuth: false });
+  assert.deepEqual(buildConfig(env), { apiUrl: 'https://abc.execute-api.ap-south-1.amazonaws.com', userPoolId: 'ap-south-1_TestPool', region: 'ap-south-1', clientId: 'cl123', devAuth: false });
   for (const k of Object.keys(env)) assert.throws(() => buildConfig({ ...env, [k]: '' }), new RegExp(k));
 });
 
 test('buildConfig refuses non-https and malformed URLs', () => {
   assert.throws(() => buildConfig({ ...env, API_URL: 'http://api.example' }), /https/);
-  assert.throws(() => buildConfig({ ...env, COGNITO_DOMAIN: 'not a url' }), /valid URL/);
+  assert.throws(() => buildConfig({ ...env, API_URL: 'not a url' }), /valid URL/);
 });
 
 test('the import map hash matches the script text exactly', () => {
@@ -29,8 +29,8 @@ test('the import map hash matches the script text exactly', () => {
 });
 
 test('the policy names exact origins and has no wildcards or unsafe-inline', () => {
-  const csp = buildCsp({ apiUrl: 'https://abc.execute-api.ap-south-1.amazonaws.com', authDomain: 'https://santa-x.auth.ap-south-1.amazoncognito.com', html });
-  assert.match(csp, /connect-src 'self' https:\/\/abc\.execute-api\.ap-south-1\.amazonaws\.com https:\/\/santa-x\.auth\.ap-south-1\.amazoncognito\.com;/);
+  const csp = buildCsp({ apiUrl: 'https://abc.execute-api.ap-south-1.amazonaws.com', region: 'ap-south-1', html });
+  assert.match(csp, /connect-src 'self' https:\/\/abc\.execute-api\.ap-south-1\.amazonaws\.com https:\/\/cognito-idp\.ap-south-1\.amazonaws\.com;/);
   assert.match(csp, /default-src 'none'/);
   assert.match(csp, /script-src 'self' 'sha256-[A-Za-z0-9+/=]+'/);
   assert.ok(!csp.includes('unsafe-inline') && !csp.includes('unsafe-eval') && !/\*/.test(csp));

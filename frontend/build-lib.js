@@ -14,9 +14,10 @@ const httpsOrigin = (value, name) => {
 export function buildConfig(env) {
   const need = (k) => { if (!env[k]) throw new Error(`Missing environment variable ${k}`); return env[k]; };
   const apiUrl = need('API_URL').replace(/\/+$/, '');
-  const authDomain = need('COGNITO_DOMAIN').replace(/\/+$/, '');
-  httpsOrigin(apiUrl, 'API_URL'); httpsOrigin(authDomain, 'COGNITO_DOMAIN');
-  return { apiUrl, authDomain, clientId: need('USER_POOL_CLIENT_ID'), devAuth: false };
+  httpsOrigin(apiUrl, 'API_URL');
+  const userPoolId = need('USER_POOL_ID');
+  const region = userPoolId.split('_')[0];
+  return { apiUrl, userPoolId, region, clientId: need('USER_POOL_CLIENT_ID'), devAuth: false };
 }
 
 /** CSP hash of the inline import map, which must match the script text byte for byte. */
@@ -26,14 +27,14 @@ export function importMapHash(html) {
   return `'sha256-${createHash('sha256').update(m[1]).digest('base64')}'`;
 }
 
-export function buildCsp({ apiUrl, authDomain, html }) {
+export function buildCsp({ apiUrl, region, html }) {
   return [
     "default-src 'none'",
     `script-src 'self' ${importMapHash(html)}`,
     "style-src 'self' https://fonts.googleapis.com",
     'font-src https://fonts.gstatic.com',
     "img-src 'self' data:",
-    `connect-src 'self' ${httpsOrigin(apiUrl, 'API_URL')} ${httpsOrigin(authDomain, 'COGNITO_DOMAIN')}`,
+    `connect-src 'self' ${httpsOrigin(apiUrl, 'API_URL')} https://cognito-idp.${region}.amazonaws.com`,
     "base-uri 'none'",
     "form-action 'self'",
     "object-src 'none'",
