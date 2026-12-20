@@ -1,6 +1,7 @@
 version = 0.1
 [default.global.parameters]
 stack_name = "secret-santa-sorted"
+region = "ap-south-1"
 [default.build.parameters]
 cached = true
 parallel = true
@@ -8,3 +9,7 @@ parallel = true
 capabilities = "CAPABILITY_IAM"
 confirm_changeset = true
 resolve_s3 = true
+s3_prefix = "secret-santa-sorted"
+region = "ap-south-1"
+parameter_overrides = "FrontendOrigin=\"https://localhost:8787\""
+image_repositories = []
