@@ -49,3 +49,23 @@ test('query follows pagination', async () => {
   assert.deepEqual(items.map((i) => i.sk), ['1', '2']);
   assert.equal(c.sent[0].input.KeyConditionExpression, 'pk = :pk AND begins_with(sk, :p)');
 });
+
+test('transition can require attribute equality (compare-and-set), including "not set"', async () => {
+  const c = fake();
+  const repo = createDynamoRepo('T', c);
+  await repo.transition('g', 'META', ['drawing'], 'drawn', {}, { lockedAt: '2026-01-01T00:00:00Z', other: null });
+  const input = c.sent[0].input;
+  assert.equal(input.ConditionExpression, '#s IN (:f0) AND #e0 = :e0 AND (attribute_not_exists(#e1) OR #e1 = :null)');
+  assert.equal(input.ExpressionAttributeValues[':e0'], '2026-01-01T00:00:00Z');
+  assert.equal(input.ExpressionAttributeNames['#e0'], 'lockedAt');
+});
+
+test('increment adds atomically, sets the expiry and returns the new count', async () => {
+  const c = fake(async () => ({ Attributes: { count: 3 } }));
+  const n = await createDynamoRepo('T', c).increment('THROTTLE#u', 'JOIN#1', 'count', 1234);
+  assert.equal(n, 3);
+  const input = c.sent[0].input;
+  assert.equal(input.UpdateExpression, 'SET #t = :ttl ADD #c :one');
+  assert.equal(input.ExpressionAttributeNames['#t'], 'ttl');
+  assert.equal(input.ReturnValues, 'UPDATED_NEW');
+});

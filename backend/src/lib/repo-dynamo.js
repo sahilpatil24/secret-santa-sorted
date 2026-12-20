@@ -62,7 +62,7 @@ export function createDynamoRepo(tableName = process.env.TABLE_NAME, client) {
       } while (ExclusiveStartKey);
       return items;
     },
-    async transition(pk, sk, fromStatuses, to, patch = {}) {
+    async transition(pk, sk, fromStatuses, to, patch = {}, expect = {}) {
       const names = { '#s': 'status' };
       const values = { ':to': to };
       const sets = ['#s = :to'];
@@ -72,12 +72,23 @@ export function createDynamoRepo(tableName = process.env.TABLE_NAME, client) {
         sets.push(`#p${i} = :p${i}`);
       });
       fromStatuses.forEach((s, i) => { values[`:f${i}`] = s; });
+      const conditions = [`#s IN (${fromStatuses.map((_, i) => `:f${i}`).join(', ')})`];
+      Object.entries(expect).forEach(([key, val], i) => {
+        names[`#e${i}`] = key;
+        if (val == null) {
+          conditions.push(`(attribute_not_exists(#e${i}) OR #e${i} = :null)`);
+          values[':null'] = null;
+        } else {
+          conditions.push(`#e${i} = :e${i}`);
+          values[`:e${i}`] = val;
+        }
+      });
       try {
         await doc.send(new UpdateCommand({
           TableName: tableName,
           Key: { pk, sk },
           UpdateExpression: `SET ${sets.join(', ')}`,
-          ConditionExpression: `#s IN (${fromStatuses.map((_, i) => `:f${i}`).join(', ')})`,
+          ConditionExpression: conditions.join(' AND '),
           ExpressionAttributeNames: names,
           ExpressionAttributeValues: values,
         }));
@@ -86,6 +97,17 @@ export function createDynamoRepo(tableName = process.env.TABLE_NAME, client) {
         if (e.name === 'ConditionalCheckFailedException') return false;
         throw e;
       }
+    },
+    async increment(pk, sk, field, ttl) {
+      const names = { '#c': field };
+      const values = { ':one': 1 };
+      let update = 'ADD #c :one';
+      if (ttl) { names['#t'] = 'ttl'; values[':ttl'] = ttl; update = 'SET #t = :ttl ADD #c :one'; }
+      const out = await doc.send(new UpdateCommand({
+        TableName: tableName, Key: { pk, sk }, UpdateExpression: update,
+        ExpressionAttributeNames: names, ExpressionAttributeValues: values, ReturnValues: 'UPDATED_NEW',
+      }));
+      return out.Attributes[field];
     },
   };
 }

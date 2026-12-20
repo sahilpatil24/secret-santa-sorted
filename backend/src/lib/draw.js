@@ -5,7 +5,17 @@
 // Kuhn's augmenting-path algorithm finds a maximum matching; a perfect one means a valid draw.
 import { randomBytes } from 'node:crypto';
 
-export const secureRng = () => () => randomBytes(4).readUInt32LE(0) / 2 ** 32;
+// Reads random bytes in 4 KB blocks: one randomBytes call per number made large draws slow.
+export const secureRng = () => {
+  let buf = randomBytes(4096);
+  let pos = 0;
+  return () => {
+    if (pos + 4 > buf.length) { buf = randomBytes(4096); pos = 0; }
+    const v = buf.readUInt32LE(pos) / 2 ** 32;
+    pos += 4;
+    return v;
+  };
+};
 
 export function seededRng(seed) {
   let a = seed >>> 0;

@@ -11,11 +11,14 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@aws-sdk/client-dynamodb": "^3.600.0",
-    "@aws-sdk/lib-dynamodb": "^3.600.0"
+    "@aws-sdk/client-cognito-identity-provider": "^3.1194.0",
+    "@aws-sdk/client-dynamodb": "^3.1194.0",
+    "@aws-sdk/client-kms": "^3.1194.0",
+    "@aws-sdk/lib-dynamodb": "^3.1194.0"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.25.0",
+    "jsdom": "^31.3.0"
   },
   "allowScripts": {
     "esbuild@0.25.12": true

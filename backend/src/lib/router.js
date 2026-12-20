@@ -12,6 +12,8 @@ const routes = [
   ['POST', /^\/groups\/([\w-]+)\/draw$/, (s, u, m, b) => s.runDraw(u, m[1], { force: Boolean(b.force) })],
   ['GET', /^\/groups\/([\w-]+)\/my-draw$/, (s, u, m) => s.getMyDraw(u, m[1])],
   ['DELETE', /^\/groups\/([\w-]+)\/members\/([\w-]+)$/, (s, u, m) => s.removeMember(u, m[1], m[2])],
+  ['DELETE', /^\/groups\/([\w-]+)$/, (s, u, m) => s.deleteGroup(u, m[1])],
+  ['DELETE', /^\/me$/, (s, u) => s.deleteAccount(u)],
 ];
 
 export async function handleRequest(service, { method, path, body, user }) {
