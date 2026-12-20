@@ -67,7 +67,7 @@ export function createStage(canvas) {
     g.tree = 1; g.ring = mode === 'group' ? 1 : 0; g.gift = mode === 'gift' ? 1 : 0;
     if (mode === 'gift') {
       g.wx = wide ? visW * 0.3 : 0; g.wy = wide ? 0 : 2.2; g.wz = -7; g.ws = wide ? 0.8 : 0.5;
-      g.gx = 0; g.gy = wide ? 0.7 : 1.6; g.gs = wide ? 1 : 0.82;
+      g.gx = 0; g.gy = wide ? 0.1 : 0.85; g.gs = wide ? 1 : 0.82;
     } else if (wide) {
       g.wx = visW * (mode === 'group' ? 0.2 : 0.27); g.wy = mode === 'group' ? -0.3 : -0.15; g.wz = 0; g.ws = mode === 'group' ? 0.8 : 0.92;
     } else {

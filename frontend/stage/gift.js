@@ -84,7 +84,7 @@ export function createRevealGift(tweens) {
       inner.intensity = 50 * clamp(k, 0, 1);
       if (tag.visible) {
         const e = clamp(k, 0, 1);
-        tag.position.set(0, lerp(H * 0.4, H + 2.9, e) + Math.sin(t * 1.6) * 0.07 * e, lerp(0, 1.0, e));
+        tag.position.set(0, lerp(H * 0.4, H + 2.35, e) + Math.sin(t * 1.6) * 0.07 * e, lerp(0, 1.0, e));
         tag.scale.setScalar(Math.max(0.001, e * 1.3));
         tag.rotation.set(-0.06 + pointer.y * 0.1, pointer.x * 0.35 + Math.sin(t * 0.9) * 0.05, Math.sin(t * 1.2) * 0.03);
       }
