@@ -10,6 +10,7 @@ const h = (tag, attrs = {}, ...kids) => {
     if (v == null || v === false) continue;
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (k === 'class') el.className = v;
+    else if (k === 'style') el.style.cssText = v; // CSSOM, so a strict Content-Security-Policy does not block it
     else el.setAttribute(k, v === true ? '' : v);
   }
   for (const kid of kids.flat()) {
@@ -86,58 +87,81 @@ function confirmButton(label, confirmLabel, action, cls = '') {
 }
 
 /* ---------- session and sign-in ---------- */
-const loadSession = () => { try { return JSON.parse(localStorage.getItem(SESSION_KEY)); } catch { return null; } };
-const saveSession = (s) => localStorage.setItem(SESSION_KEY, JSON.stringify(s));
-const clearSession = () => localStorage.removeItem(SESSION_KEY);
+// Sign-in happens on Cognito's hosted pages (authorization code flow with PKCE), so passwords never touch this app.
+// The ID token lives in sessionStorage (this tab only). No refresh token is kept: when the token is about to expire
+// we send the browser through the hosted sign-in again, which is instant while the Cognito session is still valid.
+const PKCE_KEY = 'santa.pkce';
+const loadSession = () => { try { return JSON.parse(sessionStorage.getItem(SESSION_KEY)); } catch { return null; } };
+const saveSession = (s) => sessionStorage.setItem(SESSION_KEY, JSON.stringify(s));
+const clearSession = () => sessionStorage.removeItem(SESSION_KEY);
 
 function jwtClaims(token) {
   const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
   return JSON.parse(decodeURIComponent(escape(atob(part))));
 }
 
-async function cognito(target, payload) {
-  const res = await fetch(`https://cognito-idp.${cfg.region}.amazonaws.com/`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-amz-json-1.1', 'x-amz-target': `AWSCognitoIdentityProviderService.${target}` },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const friendly = {
-      UsernameExistsException: 'An account with this email already exists. Sign in instead.',
-      NotAuthorizedException: 'Wrong email or password.',
-      CodeMismatchException: 'That code is not right. Check the email and try again.',
-      ExpiredCodeException: 'That code has expired. Request a new one.',
-      InvalidPasswordException: 'Use at least 8 characters with an upper-case letter, a lower-case letter and a number.',
-    }[data.__type?.split('#').pop()];
-    const err = new Error(friendly ?? data.message ?? 'Sign-in failed.');
-    err.type = data.__type?.split('#').pop();
-    throw err;
-  }
-  return data;
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const randomString = (n) => b64url(crypto.getRandomValues(new Uint8Array(n)));
+const redirectUri = () => `${location.origin}${location.pathname}`;
+const authConfigured = () => Boolean(cfg.authDomain && cfg.clientId);
+// Navigation goes through one function so tests can observe it (window.santaNavigate is only ever set by tests).
+const go = (url) => (typeof window.santaNavigate === 'function' ? window.santaNavigate(url) : location.assign(url));
+
+async function startLogin({ signup = false } = {}) {
+  if (!authConfigured()) throw new Error('Sign-in is not configured for this site yet.');
+  const verifier = randomString(48);
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const state = randomString(16);
+  sessionStorage.setItem(PKCE_KEY, JSON.stringify({ verifier, state, returnTo: location.hash || '#/' }));
+  const q = new URLSearchParams({ response_type: 'code', client_id: cfg.clientId, redirect_uri: redirectUri(), scope: 'openid email profile', state, code_challenge: challenge, code_challenge_method: 'S256' });
+  go(`${cfg.authDomain}/${signup ? 'signup' : 'oauth2/authorize'}?${q}`);
 }
 
-function sessionFromAuth(result, fallbackRefresh) {
-  const idToken = result.IdToken;
-  const c = jwtClaims(idToken);
-  return { idToken, refreshToken: result.RefreshToken ?? fallbackRefresh, exp: c.exp * 1000, name: c.name || String(c.email).split('@')[0], email: c.email };
+/** Runs once at page load. If the URL carries a sign-in result, finish it. Returns true when it did. */
+async function finishLogin() {
+  const params = new URLSearchParams(location.search);
+  if (!params.has('code') && !params.has('error')) return false;
+  const saved = (() => { try { return JSON.parse(sessionStorage.getItem(PKCE_KEY)); } catch { return null; } })();
+  sessionStorage.removeItem(PKCE_KEY);
+  const back = /^#\/[\w/-]*$/.test(saved?.returnTo ?? '') ? saved.returnTo : '#/';
+  history.replaceState(null, '', `${location.pathname}${back}`); // remove the code from the address bar and history
+  if (params.has('error')) { flash(`Sign-in did not finish: ${params.get('error_description') ?? params.get('error')}`, 'error'); return true; }
+  if (!saved || saved.state !== params.get('state')) { flash('Sign-in could not be verified. Please try again.', 'error'); return true; }
+  try {
+    const res = await fetch(`${cfg.authDomain}/oauth2/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', client_id: cfg.clientId, code: params.get('code'), redirect_uri: redirectUri(), code_verifier: saved.verifier }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.id_token) throw new Error(data.error ?? 'token exchange failed');
+    const c = jwtClaims(data.id_token);
+    saveSession({ idToken: data.id_token, exp: c.exp * 1000, name: c.name || String(c.email).split('@')[0], email: c.email });
+  } catch (e) { flash('Sign-in failed. Please try again.', 'error'); console.warn('sign-in:', e); }
+  return true;
 }
 
 async function authHeader() {
-  let s = loadSession();
+  const s = loadSession();
   if (!s) throw new Error('Please sign in.');
   if (s.dev) return `Dev ${s.id}:${encodeURIComponent(s.name)}`;
-  if (s.exp - Date.now() < 60_000) {
-    try {
-      const out = await cognito('InitiateAuth', { AuthFlow: 'REFRESH_TOKEN_AUTH', ClientId: cfg.clientId, AuthParameters: { REFRESH_TOKEN: s.refreshToken } });
-      s = sessionFromAuth(out.AuthenticationResult, s.refreshToken);
-      saveSession(s);
-    } catch { signOut(); throw new Error('Your session expired. Please sign in again.'); }
-  }
+  if (s.exp - Date.now() < 30_000) { await reauth(); throw new Error('Your session ended. Signing you in again...'); }
   return s.idToken;
 }
 
-function signOut() { clearSession(); renderNav(); route(); }
+/** Token expired or rejected: go through the hosted sign-in again (instant if the Cognito session is still valid). */
+async function reauth() {
+  const s = loadSession();
+  clearSession(); renderNav();
+  if (s?.dev || !authConfigured()) return route();
+  await startLogin();
+}
+
+function signOut() {
+  const s = loadSession();
+  clearSession(); renderNav();
+  if (s?.dev || !authConfigured()) return route();
+  go(`${cfg.authDomain}/logout?${new URLSearchParams({ client_id: cfg.clientId, logout_uri: redirectUri() })}`);
+}
 
 /* ---------- API ---------- */
 async function api(method, path, body) {
@@ -147,7 +171,7 @@ async function api(method, path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401) { signOut(); throw new Error('Please sign in again.'); }
+  if (res.status === 401) { await reauth(); throw new Error('Your session ended. Signing you in again...'); }
   if (!res.ok) throw new Error(data.message ?? `Request failed (${res.status}).`);
   return data;
 }
@@ -166,62 +190,26 @@ function renderNav() {
 }
 
 function authScreen() {
-  let mode = cfg.devAuth ? 'dev' : 'in';
-  let pending = null;
-  const root = h('div');
-
-  const field = (label, name, type = 'text', extra = {}) => [h('label', { for: name }, label), h('input', { id: name, name, type, required: true, ...extra })];
-  const val = (form, n) => form.elements[n].value.trim();
-
-  function render() {
-    const tabs = cfg.devAuth || mode === 'confirm' ? null : h('div', { class: 'tabs', role: 'tablist' },
-      h('button', { type: 'button', role: 'tab', 'aria-selected': mode === 'in', onclick: () => { mode = 'in'; render(); } }, 'Sign in'),
-      h('button', { type: 'button', role: 'tab', 'aria-selected': mode === 'up', onclick: () => { mode = 'up'; render(); } }, 'Create account'));
-    let form;
-    if (mode === 'dev') {
-      form = h('form', { onsubmit: (e) => { e.preventDefault(); const name = val(e.target, 'name'); saveSession({ dev: true, id: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'guest', name }); renderNav(); route(); } },
-        h('p', { class: 'banner' }, 'Local test mode. Type any name to sign in as that person. Open a private window to be a second person.'),
-        field('Your name', 'name'), h('div', { class: 'row' }, h('button', { class: 'primary' }, 'Continue')));
-    } else if (mode === 'in') {
-      form = h('form', { onsubmit: (e) => attempt(async () => {
-        e.preventDefault();
-        const email = val(e.target, 'email'); const password = e.target.elements.password.value;
-        try {
-          const out = await cognito('InitiateAuth', { AuthFlow: 'USER_PASSWORD_AUTH', ClientId: cfg.clientId, AuthParameters: { USERNAME: email, PASSWORD: password } });
-          saveSession(sessionFromAuth(out.AuthenticationResult)); renderNav(); route();
-        } catch (err) {
-          if (err.type === 'UserNotConfirmedException') { pending = { email, password }; await cognito('ResendConfirmationCode', { ClientId: cfg.clientId, Username: email }); mode = 'confirm'; render(); flash('We sent you a new code.'); } else throw err;
-        }
-      }) }, field('Email', 'email', 'email', { autocomplete: 'username' }), field('Password', 'password', 'password', { autocomplete: 'current-password' }),
-      h('div', { class: 'row' }, h('button', { class: 'primary' }, 'Sign in')));
-    } else if (mode === 'up') {
-      form = h('form', { onsubmit: (e) => attempt(async () => {
-        e.preventDefault();
-        const email = val(e.target, 'email'); const password = e.target.elements.password.value; const name = val(e.target, 'name');
-        await cognito('SignUp', { ClientId: cfg.clientId, Username: email, Password: password, UserAttributes: [{ Name: 'name', Value: name }] });
-        pending = { email, password }; mode = 'confirm'; render();
-      }) }, field('Your name', 'name', 'text', { maxlength: 40, autocomplete: 'name' }), field('Email', 'email', 'email', { autocomplete: 'username' }),
-      field('Password', 'password', 'password', { minlength: 8, autocomplete: 'new-password' }),
-      h('p', { class: 'muted' }, 'At least 8 characters, with a capital letter, a small letter and a number.'),
-      h('div', { class: 'row' }, h('button', { class: 'primary' }, 'Create account')));
-    } else {
-      form = h('form', { onsubmit: (e) => attempt(async () => {
-        e.preventDefault();
-        await cognito('ConfirmSignUp', { ClientId: cfg.clientId, Username: pending.email, ConfirmationCode: val(e.target, 'code') });
-        const out = await cognito('InitiateAuth', { AuthFlow: 'USER_PASSWORD_AUTH', ClientId: cfg.clientId, AuthParameters: { USERNAME: pending.email, PASSWORD: pending.password } });
-        saveSession(sessionFromAuth(out.AuthenticationResult)); renderNav(); route();
-      }) }, h('p', {}, `We emailed a 6-digit code to ${pending.email}. Enter it to finish.`), field('Code', 'code', 'text', { inputmode: 'numeric', autocomplete: 'one-time-code' }),
-      h('div', { class: 'row' }, h('button', { class: 'primary' }, 'Confirm and sign in'),
-        h('button', { type: 'button', onclick: () => attempt(async () => { await cognito('ResendConfirmationCode', { ClientId: cfg.clientId, Username: pending.email }); flash('New code sent.'); }) }, 'Send a new code')));
-    }
-    fill(root, tabs, form);
+  const field = (label, name) => [h('label', { for: name }, label), h('input', { id: name, name, type: 'text', required: true, maxlength: 40 })];
+  let panelBody;
+  if (cfg.devAuth) {
+    panelBody = h('form', { onsubmit: (e) => { e.preventDefault(); const name = e.target.elements.name.value.trim(); saveSession({ dev: true, id: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'guest', name }); renderNav(); route(); } },
+      h('p', { class: 'banner' }, 'Local test mode. Type any name to sign in as that person. Open a private window to be a second person.'),
+      field('Your name', 'name'), h('div', { class: 'row' }, h('button', { class: 'primary' }, 'Continue')));
+  } else if (!authConfigured()) {
+    panelBody = h('p', { class: 'banner warn' }, 'Sign-in is not configured for this site yet. The site owner needs to set COGNITO_DOMAIN and USER_POOL_CLIENT_ID.');
+  } else {
+    panelBody = h('div', {},
+      h('p', { class: 'muted' }, 'You sign in on a secure page run by Amazon Cognito. We never see your password. You can add an authenticator app for extra protection there.'),
+      h('div', { class: 'row' },
+        h('button', { type: 'button', class: 'primary big', onclick: () => attempt(() => startLogin()) }, 'Sign in'),
+        h('button', { type: 'button', class: 'big', onclick: () => attempt(() => startLogin({ signup: true })) }, 'Create account')));
   }
-  render();
   setScene('home');
   mount(h('div', { class: 'hero' }, h('p', { class: 'eyebrow' }, 'Private gift exchanges'), h('h1', {}, 'Who did you draw? Only you will know.')),
     h('p', { class: 'lede' }, 'Run a gift exchange for friends in different cities. Set a budget, share a wishlist privately, and let the app handle the draw, including the people who cannot draw each other.'),
     h('div', { class: 'chips' }, h('span', { class: 'chip' }, h('b', {}, '🔒'), ' Nobody sees who drew whom'), h('span', { class: 'chip' }, h('b', {}, '🧠'), ' Smart rules'), h('span', { class: 'chip' }, h('b', {}, '⚡'), ' Live updates')),
-    tilt(h('div', { class: 'panel' }, root), 3),
+    tilt(h('div', { class: 'panel' }, panelBody), 3),
     h('p', { class: 'hint-3d' }, '✨ The tree is alive. Click the star, the baubles and the gifts.'));
 }
 
@@ -234,6 +222,9 @@ async function homeScreen() {
       ? h('div', {}, groups.map((g) => tilt(h('div', { class: 'panel' }, h('a', { class: 'group-link', href: `#/g/${g.groupId}` }, h('span', { class: 'who' }, avatar(g.name), h('span', {}, g.name)), h('span', { class: 'arrow', 'aria-hidden': 'true' }, '→'))), 3)))
       : h('p', { class: 'lede' }, 'You are not in any exchange yet. Start one, or join with a code a friend sent you.'),
     h('div', { class: 'row' }, h('a', { class: 'button primary big', href: '#/new' }, 'Start an exchange'), h('a', { class: 'button big', href: '#/join' }, 'Join with a code')),
+    h('div', { class: 'panel' }, h('h3', {}, 'Your account'),
+      h('p', { class: 'muted' }, 'Deleting your account removes you from every exchange (the draw is patched for the others), deletes exchanges you organize for everyone, and deletes your sign-in.'),
+      confirmButton('Delete my account', 'Yes, delete everything', () => attempt(async () => { await api('DELETE', '/me'); flash('Your account was deleted.'); signOut(); }), 'quiet')),
   );
 }
 
@@ -364,7 +355,9 @@ async function groupScreen(id) {
     parts.push(h('div', { class: 'panel' }, h('h3', {}, 'Organizer'),
       h('p', { class: 'muted' }, 'You will not be able to see who drew whom. Nobody can, including you.'),
       ruleBox,
-      h('div', { class: 'row' }, drawBtn, g.members.length < 3 ? h('span', { class: 'muted' }, 'Needs at least 3 people.') : null)));
+      h('div', { class: 'row' }, drawBtn, g.members.length < 3 ? h('span', { class: 'muted' }, 'Needs at least 3 people.') : null),
+      h('div', { class: 'row' }, confirmButton('Delete this exchange', 'Yes, delete it for everyone', () => attempt(async () => { await api('DELETE', `/groups/${id}`); flash('Exchange deleted.'); location.hash = '#/'; }), 'quiet')),
+      g.expiresAt ? h('p', { class: 'muted' }, `Everything in this exchange is deleted automatically on ${new Date(g.expiresAt).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })}.`) : null));
   }
   mount(parts);
   if (wasStatus === 'open' && g.status !== 'open') setTimeout(() => withStage((s) => s.celebrate()), 500);
@@ -446,4 +439,4 @@ async function route() {
   });
 }
 window.addEventListener('hashchange', route);
-route();
+finishLogin().finally(() => route());
