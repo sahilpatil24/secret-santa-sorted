@@ -1,19 +1,19 @@
-AWSTemplateFormatVersion: '2010-09-09'
+AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: Secret Santa, Sorted - Cognito (hosted sign-in), HTTP API, Lambda, DynamoDB, KMS (frontend is hosted on Amplify)
 
 Parameters:
   FrontendOrigin:
     Type: String
-    Default: 'http://localhost:8787'
+    Default: "http://localhost:8787"
     Description: Origin of the website, e.g. https://main.d1234abcd.amplifyapp.com (no trailing slash). Used for CORS and as the sign-in return address.
   ExtraOrigin:
     Type: String
-    Default: ''
+    Default: ""
     Description: Optional second origin, e.g. http://localhost:8787 to run the site locally against this stack. Leave empty in production.
   AuthDomainPrefix:
     Type: String
-    AllowedPattern: '^[a-z0-9]([a-z0-9-]{1,60}[a-z0-9])$'
+    AllowedPattern: "^[a-z0-9]([a-z0-9-]{1,60}[a-z0-9])$"
     ConstraintDescription: 3 to 62 lower-case letters, numbers or hyphens. Must not contain the words aws, amazon or cognito.
     Description: Prefix of the Cognito sign-in domain (https://<prefix>.auth.<region>.amazoncognito.com). Must be unique across AWS in the region, e.g. santa-yourname-4821.
   ApiRateLimit:
@@ -25,7 +25,7 @@ Parameters:
     Default: 200
 
 Conditions:
-  HasExtraOrigin: !Not [!Equals [!Ref ExtraOrigin, '']]
+  HasExtraOrigin: !Not [!Equals [!Ref ExtraOrigin, ""]]
 
 Resources:
   Table:
@@ -54,16 +54,16 @@ Resources:
   AssignmentKey:
     Type: AWS::KMS::Key
     Properties:
-      Description: !Sub '${AWS::StackName} - wraps the data keys that encrypt gift assignments'
+      Description: !Sub "${AWS::StackName} - wraps the data keys that encrypt gift assignments"
       EnableKeyRotation: true
       PendingWindowInDays: 7
       KeyPolicy:
-        Version: '2012-10-17'
+        Version: "2012-10-17"
         Statement:
           - Sid: ManageKeyButNotUseIt
             Effect: Allow
             Principal:
-              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
             Action:
               - kms:CreateAlias
               - kms:Describe*
@@ -79,35 +79,40 @@ Resources:
               - kms:UntagResource
               - kms:ScheduleKeyDeletion
               - kms:CancelKeyDeletion
-            Resource: '*'
+            Resource: "*"
           - Sid: OnlyTheApiFunctionMayUseIt
             Effect: Allow
             Principal:
-              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
             Action:
               - kms:GenerateDataKey
               - kms:Decrypt
-            Resource: '*'
+            Resource: "*"
             Condition:
               ArnEquals:
-                'aws:PrincipalArn': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-api-role'
+                "aws:PrincipalArn": !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-api-role"
 
   AssignmentKeyAlias:
     Type: AWS::KMS::Alias
     Properties:
-      AliasName: !Sub 'alias/${AWS::StackName}-assignments'
+      AliasName: !Sub "alias/${AWS::StackName}-assignments"
       TargetKeyId: !Ref AssignmentKey
 
   UserPool:
     Type: AWS::Cognito::UserPool
     Properties:
-      UserPoolName: !Sub '${AWS::StackName}-users'
+      UserPoolName: !Sub "${AWS::StackName}-users"
       UsernameAttributes: [email]
       AutoVerifiedAttributes: [email]
       MfaConfiguration: OPTIONAL
       EnabledMfas: [SOFTWARE_TOKEN_MFA]
       Schema:
-        - { Name: name, AttributeDataType: String, Mutable: true, Required: false }
+        - {
+            Name: name,
+            AttributeDataType: String,
+            Mutable: true,
+            Required: false,
+          }
       Policies:
         PasswordPolicy:
           MinimumLength: 10
@@ -138,17 +143,19 @@ Resources:
       AllowedOAuthFlows: [code]
       AllowedOAuthScopes: [openid, email, profile]
       CallbackURLs:
-        - !Sub '${FrontendOrigin}/'
-        - !If [HasExtraOrigin, !Sub '${ExtraOrigin}/', !Ref 'AWS::NoValue']
+        - !Sub "${FrontendOrigin}/"
+        - !If [HasExtraOrigin, !Sub "${ExtraOrigin}/", !Ref "AWS::NoValue"]
       LogoutURLs:
-        - !Sub '${FrontendOrigin}/'
-        - !If [HasExtraOrigin, !Sub '${ExtraOrigin}/', !Ref 'AWS::NoValue']
+        - !Sub "${FrontendOrigin}/"
+        - !If [HasExtraOrigin, !Sub "${ExtraOrigin}/", !Ref "AWS::NoValue"]
       # Passwords never reach our own code. ADMIN_USER_PASSWORD_AUTH is only usable with AWS credentials (for tests).
-      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
+      ExplicitAuthFlows:
+        [ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
       AccessTokenValidity: 60
       IdTokenValidity: 60
       RefreshTokenValidity: 1
-      TokenValidityUnits: { AccessToken: minutes, IdToken: minutes, RefreshToken: days }
+      TokenValidityUnits:
+        { AccessToken: minutes, IdToken: minutes, RefreshToken: days }
 
   HttpApi:
     Type: AWS::Serverless::HttpApi
@@ -156,7 +163,7 @@ Resources:
       CorsConfiguration:
         AllowOrigins:
           - !Ref FrontendOrigin
-          - !If [HasExtraOrigin, !Ref ExtraOrigin, !Ref 'AWS::NoValue']
+          - !If [HasExtraOrigin, !Ref ExtraOrigin, !Ref "AWS::NoValue"]
         AllowMethods: [GET, POST, PUT, DELETE, OPTIONS]
         AllowHeaders: [authorization, content-type]
         MaxAge: 600
@@ -166,7 +173,7 @@ Resources:
       # Join codes are guessable in principle, so joining gets its own tighter ceiling (the app also limits wrong
       # guesses per user). HTTP APIs cannot use AWS WAF directly; see docs/AWS_GUIDE.md for the CloudFront option.
       RouteSettings:
-        'POST /groups/join':
+        "POST /groups/join":
           ThrottlingBurstLimit: 10
           ThrottlingRateLimit: 5
       Auth:
@@ -175,28 +182,36 @@ Resources:
           CognitoJwt:
             IdentitySource: $request.header.Authorization
             JwtConfiguration:
-              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
               audience: [!Ref UserPoolClient]
 
   ApiRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub '${AWS::StackName}-api-role'
+      RoleName: !Sub "${AWS::StackName}-api-role"
       AssumeRolePolicyDocument:
-        Version: '2012-10-17'
+        Version: "2012-10-17"
         Statement:
           - Effect: Allow
             Principal: { Service: lambda.amazonaws.com }
             Action: sts:AssumeRole
       ManagedPolicyArns:
-        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
       Policies:
         - PolicyName: data-and-keys
           PolicyDocument:
-            Version: '2012-10-17'
+            Version: "2012-10-17"
             Statement:
               - Effect: Allow
-                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query, dynamodb:BatchWriteItem]
+                Action:
+                  [
+                    dynamodb:GetItem,
+                    dynamodb:PutItem,
+                    dynamodb:UpdateItem,
+                    dynamodb:DeleteItem,
+                    dynamodb:Query,
+                    dynamodb:BatchWriteItem,
+                  ]
                 Resource: !GetAtt Table.Arn
               - Effect: Allow
                 Action: [kms:GenerateDataKey, kms:Decrypt]
@@ -214,8 +229,8 @@ Resources:
         Target: es2022
         Minify: false
         Sourcemap: true
-        OutExtension: ['.js=.mjs']
-        External: ['@aws-sdk/*']
+        OutExtension: [".js=.mjs"]
+        External: ["@aws-sdk/*"]
         EntryPoints: [src/handlers/api.js]
     Properties:
       CodeUri: backend/
@@ -232,12 +247,30 @@ Resources:
           USER_POOL_ID: !Ref UserPool
           NODE_OPTIONS: --enable-source-maps
       Events:
-        Any:
+        GetProxy:
           Type: HttpApi
           Properties:
             ApiId: !Ref HttpApi
             Path: /{proxy+}
-            Method: ANY
+            Method: GET
+        PostProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /{proxy+}
+            Method: POST
+        PutProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /{proxy+}
+            Method: PUT
+        DeleteProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /{proxy+}
+            Method: DELETE
         JoinGroup:
           Type: HttpApi
           Properties:
@@ -247,10 +280,10 @@ Resources:
 
 Outputs:
   ApiUrl:
-    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
   AuthDomain:
     Description: Value for COGNITO_DOMAIN in Amplify
-    Value: !Sub 'https://${AuthDomainPrefix}.auth.${AWS::Region}.amazoncognito.com'
+    Value: !Sub "https://${AuthDomainPrefix}.auth.${AWS::Region}.amazoncognito.com"
   UserPoolId:
     Value: !Ref UserPool
   UserPoolClientId:
