@@ -15,12 +15,13 @@ Running a remote Secret Santa is easy until you hit the two hard parts:
 
 - Create exchanges with a name, budget, currency, and optional exchange date.
 - Share a 6-character join code (ambiguity-free alphabet) or direct invite link.
-- Email/password sign-up and sign-in backed by Amazon Cognito (with email verification codes and automatic token refresh).
+- Sign-up and sign-in on Amazon Cognito's hosted pages (authorization code flow with PKCE): email verification, password reset and optional authenticator-app MFA. Passwords never reach this app.
 - Private wishlists with an optional "things to avoid" note — visible only to the person who drew you.
 - Undirected (mutual) and directed (one-way) off-limits rules managed by the organizer before the draw.
 - Constrained draw with swap avoidance and actionable Hall-violation errors naming the conflicting group when no valid draw exists.
 - Interactive animated envelope screen that reveals only your own recipient and wishlist.
 - Minimal-change dropout repair when someone leaves or is removed, notifying only affected givers (or resetting cleanly to `open` when no repair exists).
+- Assignments are encrypted (per-group AES-GCM keys wrapped by AWS KMS), draws are switched on atomically, and exchanges delete themselves after the event. Organizers can delete an exchange and anyone can delete their account.
 - Full local dev mode with in-memory storage and dev sign-in — no AWS account required to run or test.
 
 ## Quick start (local, no AWS needed)
@@ -30,7 +31,7 @@ Requires **Node.js 22+** (Node 24 matches the Lambda runtime) and `npm`.
 ```bash
 cd backend
 npm install
-npm test      # runs the node:test suite (30 tests)
+npm test      # runs the node:test suite (78 tests)
 npm run dev   # starts http://localhost:8787
 ```
 
@@ -48,10 +49,11 @@ Quick end-to-end walkthrough:
 | Piece | Service | Purpose |
 | --- | --- | --- |
 | Website | AWS Amplify Hosting | Serves `frontend/` over HTTPS |
-| Sign-in | Amazon Cognito User Pool | Accounts, email confirmation, JWT tokens |
-| API | API Gateway HTTP API | Public endpoint with Cognito JWT authorizer, CORS, and throttling |
+| Sign-in | Amazon Cognito User Pool + hosted sign-in domain | Accounts, email confirmation, password reset, optional MFA, JWT tokens (authorization code + PKCE) |
+| API | API Gateway HTTP API | Public endpoint with Cognito JWT authorizer, CORS, API-wide and join-route throttling |
 | Logic | AWS Lambda (Node.js 24, arm64) | Single function running the internal transport-neutral router |
-| Data | Amazon DynamoDB (on-demand) | Single-table storage with encryption at rest and PITR |
+| Data | Amazon DynamoDB (on-demand) | Single-table storage with encryption at rest, PITR and TTL expiry |
+| Encryption | AWS KMS | Wraps per-group data keys; only the API function's role may use the key |
 | Logs | CloudWatch Logs | Lambda output and errors |
 
 ### Key design choices
@@ -60,33 +62,43 @@ Quick end-to-end walkthrough:
 - **Transport-neutral router and service:** identical business logic runs in Lambda, unit tests, and the local dev server.
 - **Repository interface (`repo-memory.js` / `repo-dynamo.js`):** fast offline tests and local development without AWS.
 - **Single-table DynamoDB with no GSIs:** every access pattern is a key lookup or prefix query on one partition key.
-- **Zero-framework frontend:** static HTML/CSS/JS calling Cognito directly via `fetch` with `textContent` rendering everywhere to prevent XSS.
+- **Zero-framework frontend:** static HTML/CSS/JS with `textContent` rendering everywhere to prevent XSS. Three.js is vendored in `frontend/vendor` (no bundler, no runtime CDN), which is what makes a strict Content-Security-Policy possible.
+- **Versioned, atomic draws:** every draw or repair writes a complete new set of encrypted assignments, then switches `activeVersion` in one conditional write.
+- **Hosted sign-in:** Cognito's pages handle passwords, reset and MFA; the app only starts the PKCE flow and keeps a short-lived ID token in `sessionStorage`.
 
 ## Project layout
 
 ```text
-template.yaml            AWS SAM template: Cognito, HTTP API, Lambda, DynamoDB
+template.yaml            AWS SAM template: Cognito + hosted sign-in, HTTP API, Lambda, DynamoDB, KMS, IAM role
 samconfig.toml           SAM CLI defaults
-amplify.yml              Amplify Hosting build config (appRoot: frontend)
+amplify.yml              Amplify Hosting build config (appRoot: frontend) and security headers
 backend/
-  package.json           ESM package, scripts, AWS SDK & esbuild devDependency
-  src/handlers/api.js    Lambda entry point (reads Cognito JWT claims)
+  package.json           ESM package, scripts, AWS SDK, esbuild and jsdom devDependencies
+  src/handlers/api.js    Lambda entry point (reads Cognito JWT claims, wires KMS and Cognito adapters)
   src/lib/draw.js        Pure bipartite matching draw & dropout repair
-  src/lib/service.js     Domain rules, validation, and privacy enforcement
+  src/lib/service.js     Domain rules, validation, privacy, versioned draws, deletion, retention
+  src/lib/crypto.js      Envelope encryption (KMS data keys, AES-256-GCM) plus a local stand-in
+  src/lib/identity.js    Cognito user deletion adapter
   src/lib/router.js      Transport-neutral routes and error mapping
-  src/lib/repo-dynamo.js DynamoDB repository (conditional updates, batched retries)
+  src/lib/repo-dynamo.js DynamoDB repository (conditional updates, counters, batched retries)
   src/lib/repo-memory.js In-memory repository for tests and local mode
   src/lib/errors.js      Structured HTTP/domain error helpers
   src/lib/ids.js         UUID and readable join-code generators
-  test/                  node:test suites (draw, service, repo-dynamo)
+  test/                  node:test suites (draw, service, hardening, crypto, repo-dynamo, frontend-app, frontend-build)
 frontend/
-  index.html             Static HTML shell
+  index.html             Static HTML shell with the import map for three.js
   styles.css             Pine/berry/snow theme and envelope animation
-  app.js                 Hash router, Cognito auth, screens, envelope reveal
+  app.js                 Hash router, PKCE sign-in, screens, gift reveal
+  stage/                 Three.js scene
+  vendor/                Vendored three.js and add-ons (committed; created by scripts/vendor-three.mjs)
   config.js              Runtime config stub (overwritten by Amplify at build time)
-  gen-config.js          Generates config.js from Amplify environment variables
+  build-lib.js           Build helpers: config, Content-Security-Policy, vendor check
+  gen-config.js          Run by Amplify: writes config.js, adds the CSP, checks vendor files
+e2e/                     Playwright browser tests (not yet run)
 scripts/
   local-server.js        Serves frontend + /api locally with in-memory store
+  vendor-three.mjs       Copies three.js and the needed add-ons into frontend/vendor
+  amplify-custom-headers.yml  Security headers for manual Amplify uploads
 ```
 
 ### Everyday commands
@@ -97,23 +109,26 @@ scripts/
 | Run locally | `cd backend && npm run dev` |
 | Run on a custom port | `PORT=9000 npm run dev` |
 | Validate SAM template | `cfn-lint template.yaml` |
+| Check vendored three.js | `node -e "import('./frontend/build-lib.js').then(m => console.log(m.missingVendorFiles('frontend')))"` |
+| Recreate `frontend/vendor` | `node scripts/vendor-three.mjs [version]` |
+| Browser tests | `cd e2e && npm install && npm run install-browser && npm test` |
 | Build for AWS | `sam build` |
-| Deploy to AWS | `sam deploy --guided` (first time), then `sam deploy` |
+| Deploy to AWS | `sam deploy --guided` (first time), then `sam deploy` (repeat your parameters) |
 
 ### Configuration
 
-The backend reads a single environment variable, `TABLE_NAME` (set by `template.yaml`).
+The backend reads `TABLE_NAME`, `KMS_KEY_ID` and `USER_POOL_ID` (all set by `template.yaml`) and refuses to start if the last two are missing.
 
 The frontend reads `window.CONFIG` from `frontend/config.js`:
 
 | Key | Meaning |
 | --- | --- |
 | `apiUrl` | Base URL of the HTTP API (no trailing slash) |
-| `region` | AWS region of the Cognito user pool |
+| `authDomain` | Cognito hosted sign-in address (the `AuthDomain` stack output) |
 | `clientId` | Cognito app client ID |
 | `devAuth` | `true` only when served by `scripts/local-server.js` |
 
-On Amplify, `frontend/gen-config.js` generates `config.js` at build time from `API_URL`, `COGNITO_REGION`, and `USER_POOL_CLIENT_ID`.
+On Amplify, `frontend/gen-config.js` generates `config.js` at build time from `API_URL`, `COGNITO_DOMAIN` and `USER_POOL_CLIENT_ID`, adds a Content-Security-Policy with those exact addresses (`DISABLE_CSP=1` turns it off), and fails the build with a readable message if `frontend/vendor` is incomplete.
 
 ## How the draw works
 
@@ -138,34 +153,40 @@ A draw is a **perfect matching in a bipartite graph**. Each participant appears 
 
 ### Enforced guarantees
 
-- Assignments are stored one item per giver; no endpoint returns the full draw, including for the organizer.
-- Wishlists are returned only to the owner or the person who drew them.
+- Assignments are stored one item per giver and draw version, with the recipient encrypted (AES-256-GCM, per-group key wrapped by KMS, bound to group and giver). Reading the table shows ciphertext only; only the API function's role may use the KMS key.
+- No endpoint returns the full draw, including for the organizer. Wishlists are returned only to the owner or the person who drew them.
 - Draw and dropout responses return only counts (`participants` / `reassigned`), never who changed.
-- Concurrency-sensitive transitions (`open -> drawing -> drawn`, `drawn -> repairing -> drawn|open`) use conditional writes (`repo.transition`).
-- User-supplied text is always rendered via `textContent` (never `innerHTML`).
+- A draw or repair is invisible until it is complete: a new version is written, then switched on with one conditional write. A failed attempt leaves the previous draw intact, and a lock older than 60 seconds is rolled back automatically.
+- Concurrency-sensitive transitions (`open -> drawing -> drawn`, `drawn -> repairing -> drawn|open`, `-> deleting`) use conditional writes (`repo.transition`).
+- Wrong join codes are limited (10 per user per 15 minutes, then HTTP 429), and `POST /groups/join` has its own API throttle.
+- Passwords are entered only on Cognito's hosted pages; the app keeps a short-lived ID token in `sessionStorage` and no refresh token.
+- Data does not outlive its purpose: exchanges expire 30 days after the exchange date (120 days after creation without a date), organizers can delete an exchange, and anyone can delete their account.
+- User-supplied text is always rendered via `textContent` (never `innerHTML`), and a strict Content-Security-Policy backs that up.
 
 ### Known limits
 
-- Privacy is enforced at the application layer; an AWS admin with direct DynamoDB read access can inspect table items. Field-level KMS encryption is a natural hardening step.
+- The API itself decrypts assignments on request, so a bug in it, or a compromised function role, exposes them. Administrators can change the KMS key policy to grant themselves access; CloudTrail records that.
 - The organizer can see rules they created, which reveals who *cannot* be their match (never who *is*).
 - Joining is blocked after the draw; adding someone late requires a full redraw.
 - The draw is randomized and unpredictable in practice, though not strictly uniform over all valid matchings.
 - Cognito's default email sender is limited to ~50 emails/day; connect Amazon SES for larger groups.
-- Password reset UI and group deletion are not yet implemented.
+- API Gateway HTTP APIs cannot use AWS WAF directly. Put CloudFront with a WAF web ACL in front if you need it (see `docs/AWS_GUIDE.md`).
 - Local `Dev id:name` auth exists strictly inside `scripts/local-server.js` and is never accepted by the Lambda handler.
+- Nothing here has been run against real AWS or in a real browser yet; see Testing.
 
 ## Data model (DynamoDB single table)
 
 | `pk` | `sk` | Holds |
 | --- | --- | --- |
-| `GROUP#<id>` | `META` | `name`, `budget`, `currency`, `exchangeDate`, `organizerId`, `joinCode`, `status`, `drawVersion`, `resetReason` |
-| `GROUP#<id>` | `MEMBER#<userId>` | `displayName`, `wishlist { items, note }`, `joinedAt` |
-| `GROUP#<id>` | `RULE#<a>~<b>` | `a`, `b`, `directed` |
-| `GROUP#<id>` | `ASSIGN#<giverId>` | `recipientId`, `version`, `notice` |
-| `JOIN#<code>` | `META` | `groupId` |
-| `USER#<userId>` | `GROUP#<id>` | `groupId`, `groupName`, `joinedAt` |
+| `GROUP#<id>` | `META` | `name`, `budget`, `currency`, `exchangeDate`, `organizerId`, `joinCode`, `status`, `activeVersion`, `drawVersion`, `dataKeyWrapped`, `versionCounter`, `lockedAt`, `prevStatus`, `resetReason`, `ttl` |
+| `GROUP#<id>` | `MEMBER#<userId>` | `displayName`, `wishlist { items, note }`, `joinedAt`, `ttl` |
+| `GROUP#<id>` | `RULE#<a>~<b>` | `a`, `b`, `directed`, `ttl` |
+| `GROUP#<id>` | `ASSIGN#<version>#<giverId>` | `giverId`, `recipientEnc`, `version`, `notice`, `noticeAt`, `ttl` |
+| `JOIN#<code>` | `META` | `groupId`, `ttl` |
+| `USER#<userId>` | `GROUP#<id>` | `groupId`, `groupName`, `joinedAt`, `ttl` |
+| `THROTTLE#<userId>` | `JOIN#<window>` | `count`, `ttl` |
 
-Status values: `open`, `drawing`, `drawn`, `repairing`.
+Status values: `open`, `drawing`, `drawn`, `repairing`, `deleting`.
 
 ## API reference
 
@@ -183,8 +204,10 @@ All routes require a Cognito ID token in the `Authorization` header (or `Dev <id
 | `POST /groups/{id}/draw` | organizer | Run the draw; pass `{ force: true }` to redraw |
 | `GET /groups/{id}/my-draw` | member | Retrieve your recipient and their wishlist |
 | `DELETE /groups/{id}/members/{memberId}` | self or organizer | Leave or remove; patches the draw if already drawn |
+| `DELETE /groups/{id}` | organizer | Delete the exchange for everyone |
+| `DELETE /me` | anyone | Delete your account (leave exchanges, delete ones you organize, delete your sign-in) |
 
-Errors return JSON `{ code, message, details? }`. Notable codes: `NO_VALID_DRAW` (422), `TOO_FEW` (422), `DRAW_ALREADY_RUN` (409), `BUSY` (409), `ORGANIZER_CANNOT_LEAVE` (409), `FORBIDDEN` (403).
+Errors return JSON `{ code, message, details? }`. Notable codes: `NO_VALID_DRAW` (422), `TOO_FEW` (422), `DRAW_ALREADY_RUN` (409), `BUSY` (409), `ORGANIZER_CANNOT_LEAVE` (409), `PARTIAL_DELETE` (409), `TOO_MANY_ATTEMPTS` (429), `FORBIDDEN` (403).
 
 ## Testing
 
@@ -193,152 +216,43 @@ cd backend
 npm test
 ```
 
-30 automated tests using `node:test`:
+78 automated tests using `node:test`:
 
 - **`draw.test.js`:** validity across 200 seeds, swap avoidance, 3-cycle, directed rules, Hall violation diagnostics, dropout repair correctness and minimal changes, 500-person scale benchmark.
 - **`service.test.js`:** privacy of assignments and wishlists, organizer-only actions, rules across 40 redraws, impossible-rule errors, dropout repair and reset fallback, input validation, router auth/error handling.
-- **`repo-dynamo.test.js`:** request shapes for conditional updates, `putIfAbsent` conflict handling, 25-item batch chunking with retry of unprocessed items, and query pagination using a fake document client.
+- **`hardening.test.js`:** no plaintext recipient in the table, ciphertext tamper detection, KMS key reuse and caching, failed draws/repairs leave the old draw intact, crash after the switch, stale-lock rollback, simultaneous draws, version pruning, exchange and account deletion (including partial failure), retention rule, join limiter.
+- **`crypto.test.js`:** envelope encryption, binding to group and giver, KMS calls with a fake client, Cognito deletion adapter.
+- **`repo-dynamo.test.js`:** request shapes for conditional updates, compare-and-set, counters, batching and pagination using a fake client.
+- **`frontend-app.test.js`:** the real `frontend/app.js` in jsdom: PKCE flow, callback and state checks, expiry, safe rendering, account deletion, local mode.
+- **`frontend-build.test.js`:** Amplify build helpers (config, CSP, vendor check) and a lint for code a strict CSP would block.
 
-Note: automated tests do not cover the browser UI or live AWS services — see the deployment smoke test below.
+Browser tests (Playwright, desktop and phone sizes) are in `e2e/` and have not been run yet. Automated tests do not cover layout, 3D rendering, or live AWS services; the AWS guide has a manual checklist.
 
 ## Deploy to AWS
 
-Expect ~45–60 minutes for a first-time setup. Everything except Amplify Hosting is provisioned from `template.yaml` via AWS SAM.
+The full walkthrough is **[docs/AWS_GUIDE.md](docs/AWS_GUIDE.md)** (about 60 to 90 minutes the first time). In short:
 
-### 1. Prepare account and tools
+1. Prepare an account and tools (AWS CLI v2, SAM CLI, Node.js 22+), and add a budget alert.
+2. `cd backend && npm install && npm test`, make sure `frontend/vendor` is committed and complete, then `sam build && sam deploy --guided`. Choose a unique `AuthDomainPrefix` and accept `CAPABILITY_NAMED_IAM`.
+3. Smoke-test with the CLI (no token is refused, the KMS key is locked down, TTL is on, wrong join codes are limited).
+4. Host `frontend/` on Amplify with `API_URL`, `COGNITO_DOMAIN` and `USER_POOL_CLIENT_ID`, then redeploy the stack with `FrontendOrigin=https://<your-amplify-domain>` so CORS and the sign-in return address match.
+5. Try it end to end with real accounts.
 
-1. Avoid using the root account for daily work — create an IAM Identity Center user (recommended) or MFA-protected IAM admin user.
-2. Add a small monthly AWS Budgets alert (e.g. $5 USD).
-3. Choose a region that supports Cognito, Lambda, DynamoDB, and Amplify (examples use `ap-south-1`).
-4. Install **AWS CLI v2**, **AWS SAM CLI**, and **Node.js 22+**, then authenticate:
-
-```bash
-aws --version && sam --version && node --version
-aws configure sso      # or: aws configure
-aws sts get-caller-identity
-```
-
-### 2. Test and deploy the backend
-
-```bash
-cd backend && npm install && npm test && cd ..
-sam build
-sam deploy --guided
-```
-
-Suggested prompts:
-
-| Prompt | Value |
-| --- | --- |
-| Stack Name | `secret-santa-sorted` |
-| AWS Region | `ap-south-1` |
-| FrontendOrigin | `http://localhost:8787` (updated after Amplify deploy) |
-| Confirm changes before deploy | `y` |
-| Allow SAM CLI IAM role creation | `y` |
-| Disable rollback | `n` |
-| Save arguments to `samconfig.toml` | `y` |
-
-Inspect the stack outputs:
-
-```bash
-aws cloudformation describe-stacks --stack-name secret-santa-sorted \
-  --query "Stacks[0].Outputs" --output table
-```
-
-Save `ApiUrl`, `UserPoolId`, `UserPoolClientId`, and `Region`. The DynamoDB table uses `DeletionPolicy: Retain` so deleting the stack does not wipe data.
-
-### 3. Smoke-test the API
-
-```bash
-API=<ApiUrl>
-CLIENT=<UserPoolClientId>
-POOL=<UserPoolId>
-
-# Expect 401 without token
-curl -i "$API/groups"
-
-# Create a confirmed test user and fetch an ID token
-aws cognito-idp sign-up --client-id "$CLIENT" --username test1@example.com \
-  --password 'Test1234x' --user-attributes Name=name,Value=Tester
-aws cognito-idp admin-confirm-sign-up --user-pool-id "$POOL" --username test1@example.com
-TOKEN=$(aws cognito-idp initiate-auth --client-id "$CLIENT" --auth-flow USER_PASSWORD_AUTH \
-  --auth-parameters USERNAME=test1@example.com,PASSWORD='Test1234x' \
-  --query AuthenticationResult.IdToken --output text)
-
-# Expect [] and then { groupId, joinCode }
-curl -s -H "Authorization: $TOKEN" "$API/groups"
-curl -s -X POST -H "Authorization: $TOKEN" -H 'content-type: application/json' \
-  -d '{"name":"Smoke test","budget":500}' "$API/groups"
-```
-
-### 4. Host the frontend on AWS Amplify
-
-**Option A — Git-connected (recommended):**
-
-1. Push this repository to GitHub (or GitLab/Bitbucket).
-2. In the Amplify console, select **Create new app → Host web app**, connect your repo and `main` branch.
-3. Enable monorepo mode with app root `frontend` (Amplify picks up `amplify.yml`).
-4. Add environment variables:
-   - `API_URL` — `ApiUrl` output (no trailing slash)
-   - `COGNITO_REGION` — e.g. `ap-south-1`
-   - `USER_POOL_CLIENT_ID` — `UserPoolClientId` output
-5. Deploy and note the generated domain (e.g. `https://main.d1a2b3c4d5.amplifyapp.com`).
-
-**Option B — Manual CLI zip upload:**
-
-```bash
-cd frontend
-API_URL=<ApiUrl> COGNITO_REGION=ap-south-1 USER_POOL_CLIENT_ID=<UserPoolClientId> node gen-config.js
-zip -r ../site.zip . -x gen-config.js
-cd ..
-
-APP=$(aws amplify create-app --name secret-santa-sorted --query app.appId --output text)
-aws amplify create-branch --app-id "$APP" --branch-name main
-aws amplify create-deployment --app-id "$APP" --branch-name main > deploy.json
-curl -T site.zip -H 'Content-Type: application/zip' "$(node -pe 'require("./deploy.json").zipUploadUrl')"
-aws amplify start-deployment --app-id "$APP" --branch-name main --job-id "$(node -pe 'require("./deploy.json").jobId')"
-aws amplify get-app --app-id "$APP" --query app.defaultDomain --output text
-```
-
-### 5. Update CORS to match your Amplify URL
-
-```bash
-sam deploy --parameter-overrides FrontendOrigin=https://main.<defaultDomain>
-```
-
-Match the exact origin (`https`, no trailing slash). Repeat if you attach a custom domain.
-
-### 6. End-to-end verification
-
-1. Open the Amplify URL and create accounts with real emails you can read.
-2. Confirm with the 6-digit Cognito code and sign in.
-3. Create an exchange, join with at least 3 accounts, add a rule, and run the draw.
-4. Open each account's envelope, then remove one participant and verify remaining matches stay valid.
+Upgrading from the first version? Read the last section of the guide first: old draws are not readable by the new code.
 
 ## Cost and security checklist
 
-- **Pay-per-use:** Lambda, API Gateway HTTP API, DynamoDB on-demand, Cognito, and Amplify keep costs minimal for small groups; HTTP API throttling is capped at `25 req/s` (`burst 50`).
-- **CORS:** restricted strictly to `FrontendOrigin`.
-- **Auth & IAM:** every route requires a valid Cognito ID token; the Lambda execution role only has CRUD access to its own DynamoDB table.
-- **Data protection:** DynamoDB encryption at rest and point-in-time recovery (PITR) are enabled.
-- **Frontend:** no secrets are stored client-side; run `npm audit` in `backend/` periodically.
+- **Pay-per-use:** Lambda, API Gateway, DynamoDB on-demand, Cognito and Amplify cost very little for small groups. The KMS key is the one fixed cost (about 1 USD per month). Check current pricing and keep a budget alert.
+- **CORS and sign-in:** restricted to `FrontendOrigin`; the hosted sign-in only returns to that address.
+- **Auth and IAM:** every route needs a valid Cognito ID token; one named Lambda role has only the DynamoDB, KMS and `AdminDeleteUser` access it needs.
+- **Data protection:** encryption at rest, PITR, per-group encryption of assignments, automatic expiry.
+- **Abuse limits:** API-wide throttle (`ApiRateLimit` / `ApiBurstLimit`), tighter join route limit, per-user wrong-code limiter.
+- **Browser:** exact-origin Content-Security-Policy, HSTS, no framing, no referrer. No secrets client-side. Run `npm audit` in `backend/` now and then.
+- **Privacy notice:** `docs/PRIVACY_POLICY_DRAFT.md` is a starting point (not legal advice).
 
 ## Operations and troubleshooting
 
-- **Logs:** CloudWatch log group `/aws/lambda/secret-santa-sorted-ApiFunction-...` (search `"Unhandled error"`).
-- **Log retention:** set CloudWatch retention (e.g. 30 days) so logs aren't retained indefinitely.
-- **Updates:** run tests, then `sam build && sam deploy` for backend; `git push` (or re-upload zip) for frontend.
-
-| Symptom | Likely cause and fix |
-| --- | --- |
-| Browser CORS error | `FrontendOrigin` does not match the exact site origin; redeploy Step 5 |
-| Every API call returns 401 | Wrong token type or `clientId`; API expects a Cognito **ID token** |
-| Confirmation email missing | Check spam or Cognito's daily limit; confirm manually with `admin-confirm-sign-up` |
-| `Wrong email or password` for new user | Account unconfirmed or password misses policy (8+ chars, upper, lower, number) |
-| API returns 500 | Check CloudWatch Lambda logs for `"Unhandled error"` |
-| `sam build` fails on esbuild | Run `npm install` inside `backend/` |
-| Amplify build fails (`Missing environment variable`) | Set `API_URL`, `COGNITO_REGION`, and `USER_POOL_CLIENT_ID` in Amplify |
-| Blank page | Open DevTools console — empty `config.js` means `gen-config.js` didn't run |
+Logs, backups, updates and a symptom table (redirect mismatch, CSP blocks, missing vendor files, 429s, KMS access errors and more) are in **[docs/AWS_GUIDE.md](docs/AWS_GUIDE.md)**. Set CloudWatch log retention (for example 30 days) so logs are not kept forever.
 
 ## Teardown
 
@@ -347,12 +261,14 @@ sam delete --stack-name secret-santa-sorted
 aws amplify delete-app --app-id <APP>
 ```
 
-The DynamoDB table is retained intentionally; delete it manually in the DynamoDB console when you no longer need the data.
+This removes the API, Lambda, role, Cognito pool and users, and schedules the KMS key for deletion in 7 days. The DynamoDB table is retained on purpose; its assignments become unreadable once the key is gone. Delete the table in the DynamoDB console when you are sure.
 
 ## Roadmap
 
 - Email notifications when a draw completes or repairs (Amazon SES)
-- Field-level KMS encryption of `recipientId` so table readers cannot see assignments
+- CloudFront with AWS WAF in front of the API
+- Staging and production stacks deployed from GitHub Actions (OIDC), with alarms and structured logs
 - "Do not repeat last year" rule import
 - Anonymous Q&A messaging between giver and recipient
-- Password reset flow in the UI
+- Organizer transfer and late joiners without a full redraw
+
